@@ -1,26 +1,186 @@
 #!/usr/bin/python3
-import gi
-gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk, Gio
-import speechd
+"""GTK4 reader window for Speech Dispatcher.
+
+The window is a full SSIP client: it picks the output module, language, voice and
+delivery parameters, uses Speech Dispatcher's pause/resume/stop/cancel commands, and
+shows the asynchronous message events reported by the server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Iterable
+from typing import Any
+
+try:
+    import gi
+
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+except Exception:  # Allow helper functions to be imported without PyGObject.
+    Gdk = None
+    Gio = None
+    GLib = None
+    Gtk = None
+
+try:
+    import speechd
+except Exception:  # The window reports the missing package instead of crashing on import.
+    speechd = None
+
+APP_ID = "org.example.SpeechDispatcherReader"
+APP_TITLE = "Speech Dispatcher Reader"
+DEFAULT_CLIENT_NAME = "gtk4-speech-reader"
+DEFAULT_TEXT = "こんにちは。Speech Dispatcher 経由の読み上げテストです。"
+
+MIN_SSIP_VALUE = -100
+MAX_SSIP_VALUE = 100
+DEFAULT_RATE = 0
+DEFAULT_PITCH = 0
+DEFAULT_VOLUME = 100
+DEFAULT_LANGUAGES = ("ja", "en")
+
+LANGUAGE_NAMES = {
+    "ja": "日本語",
+    "en": "English",
+    "en-US": "English (US)",
+    "en-GB": "English (UK)",
+    "de": "Deutsch",
+    "fr": "Français",
+    "es": "Español",
+    "it": "Italiano",
+    "pt": "Português",
+    "ru": "Русский",
+    "zh": "中文",
+    "ko": "한국어",
+}
+
+PUNCTUATION_CHOICES: tuple[tuple[str, str | None], ...] = (
+    ("既定 (変更しない)", None),
+    ("すべての句読点を読む", "all"),
+    ("大半の句読点を読む", "most"),
+    ("一部の句読点を読む", "some"),
+    ("句読点を読まない", "none"),
+)
+
+SPEECH_EVENT_STATUS = {
+    "begin": "読み上げ中…",
+    "end": "読み上げが完了しました。",
+    "cancel": "読み上げはキャンセルされました。",
+    "pause": "一時停止中です。",
+    "resume": "読み上げを再開しました。",
+    "index_marks": "インデックスマークに到達しました。",
+}
+
+if Gtk is not None:
+    _WindowBase = Gtk.ApplicationWindow
+    _ApplicationBase = Gtk.Application
+else:
+
+    class _WindowBase:  # type: ignore[no-redef]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    class _ApplicationBase:  # type: ignore[no-redef]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
 
 
-class ReaderWindow(Gtk.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Speech Dispatcher Reader")
-        self.set_default_size(700, 540)
-        self.client = None
-        self.modules = []
-        self.voices = []
+def normalize_voice(voice: Any) -> tuple[str, str | None, str | None]:
+    """Normalize one voice item returned by ``list_synthesis_voices``.
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    python3-speechd returns ``(name, language, variant)`` triples, but older
+    versions and test doubles may return a plain tab-separated string.
+    """
+    if isinstance(voice, str):
+        parts = voice.split("\t")
+    else:
+        try:
+            parts = list(voice)
+        except TypeError:
+            parts = [voice]
+    name = str(parts[0]) if parts else ""
+    language = str(parts[1]) if len(parts) > 1 and parts[1] else None
+    variant = str(parts[2]) if len(parts) > 2 and parts[2] else None
+    return name, language, variant
+
+
+def format_voice_label(voice: Any) -> str:
+    """Build the human-readable label shown in the voice dropdown."""
+    name, language, variant = normalize_voice(voice)
+    detail = " / ".join(part for part in (language, variant) if part)
+    return f"{name} ({detail})" if detail else name
+
+
+def dedupe_voices(voices: Iterable[Any]) -> list[tuple[str, str | None, str | None]]:
+    """Return unique voices in discovery order, dropping empty names."""
+    unique: list[tuple[str, str | None, str | None]] = []
+    seen: set[tuple[str, str | None, str | None]] = set()
+    for raw in voices:
+        voice = normalize_voice(raw)
+        if not voice[0] or voice in seen:
+            continue
+        seen.add(voice)
+        unique.append(voice)
+    return unique
+
+
+def language_label(code: str) -> str:
+    """Map a Speech Dispatcher language code to a dropdown label."""
+    name = LANGUAGE_NAMES.get(code)
+    return f"{name} ({code})" if name else code
+
+
+def clamp_ssip_value(value: int) -> int:
+    """Clamp an SSIP parameter to the documented -100..+100 range."""
+    return max(MIN_SSIP_VALUE, min(MAX_SSIP_VALUE, int(value)))
+
+
+def _ssip_range(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be an integer, got {value!r}") from exc
+    if not MIN_SSIP_VALUE <= parsed <= MAX_SSIP_VALUE:
+        raise argparse.ArgumentTypeError(
+            f"must be between {MIN_SSIP_VALUE} and {MAX_SSIP_VALUE}, got {parsed}"
+        )
+    return parsed
+
+
+class ReaderWindow(_WindowBase):
+    def __init__(self, app: Any, options: argparse.Namespace | None = None) -> None:
+        super().__init__(application=app, title=APP_TITLE)
+        self.set_default_size(780, 700)
+
+        options = options or argparse.Namespace()
+        self.client_name = getattr(options, "client_name", None) or DEFAULT_CLIENT_NAME
+        self.address = getattr(options, "address", None)
+        self.autospawn = getattr(options, "autospawn", None)
+        self.preferred_module = getattr(options, "module", None)
+        self.preferred_language = getattr(options, "language", None)
+        self._pending_voice = getattr(options, "voice", None)
+
+        self.client: Any = None
+        self.modules: list[str] = []
+        self.languages: list[str] = []
+        self.voices: list[tuple[str, str | None, str | None]] = []
+        self._active_module: str | None = None
+        self._active_language: str | None = None
+        self._updating = False
+        self._closing = False
+        self._connected = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
         root.set_margin_start(18)
         root.set_margin_end(18)
         self.set_child(root)
 
-        title = Gtk.Label(label="Speech Dispatcher Reader")
+        title = Gtk.Label(label=APP_TITLE)
         title.add_css_class("title-2")
         title.set_xalign(0)
         root.append(title)
@@ -31,180 +191,619 @@ class ReaderWindow(Gtk.ApplicationWindow):
 
         self.text_view = Gtk.TextView()
         self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.text_view.get_buffer().set_text(
-            "こんにちは。Ubuntu 26.04 の Speech Dispatcher 読み上げテストです。"
-        )
+        initial_text = getattr(options, "text", None) or DEFAULT_TEXT
+        self.text_view.get_buffer().set_text(initial_text)
+        self.text_view.get_buffer().connect("changed", self.on_text_changed)
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
-        scroll.set_min_content_height(180)
+        scroll.set_min_content_height(150)
         scroll.set_child(self.text_view)
         root.append(scroll)
 
-        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
-        root.append(grid)
+        self.grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        root.append(self.grid)
 
-        grid.attach(Gtk.Label(label="出力モジュール", xalign=0), 0, 0, 1, 1)
-        self.module_dropdown = Gtk.DropDown.new_from_strings(["取得中…"])
-        self.module_dropdown.set_hexpand(True)
-        grid.attach(self.module_dropdown, 1, 0, 1, 1)
+        self.module_dropdown = self._add_dropdown_row(
+            0, "出力モジュール", ["取得中…"], self.on_module_changed
+        )
+        self.language_dropdown = self._add_dropdown_row(
+            1, "言語", ["取得中…"], self.on_language_changed
+        )
+        self.voice_dropdown = self._add_dropdown_row(2, "音声", ["既定音声"])
 
-        grid.attach(Gtk.Label(label="日本語音声", xalign=0), 0, 1, 1, 1)
-        self.voice_dropdown = Gtk.DropDown.new_from_strings(["既定音声"])
-        self.voice_dropdown.set_hexpand(True)
-        grid.attach(self.voice_dropdown, 1, 1, 1, 1)
+        rate = getattr(options, "rate", None)
+        pitch = getattr(options, "pitch", None)
+        volume = getattr(options, "volume", None)
+        self.rate_scale, self.rate_value = self._add_scale_row(
+            3, "読み上げ速度", DEFAULT_RATE if rate is None else rate
+        )
+        self.pitch_scale, self.pitch_value = self._add_scale_row(
+            4, "声の高さ", DEFAULT_PITCH if pitch is None else pitch
+        )
+        self.volume_scale, self.volume_value = self._add_scale_row(
+            5, "音量", DEFAULT_VOLUME if volume is None else volume
+        )
 
-        grid.attach(Gtk.Label(label="読み上げ速度", xalign=0), 0, 2, 1, 1)
-        self.rate_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -100, 100, 5)
-        self.rate_scale.set_value(0)
-        self.rate_scale.set_digits(0)
-        self.rate_scale.set_hexpand(True)
-        grid.attach(self.rate_scale, 1, 2, 1, 1)
+        self.advanced = Gtk.Expander(label="詳細設定")
+        self.advanced.set_expanded(False)
+        root.append(self.advanced)
+
+        advanced_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        advanced_box.set_margin_top(8)
+        self.advanced.set_child(advanced_box)
+
+        punctuation_grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        advanced_box.append(punctuation_grid)
+        self.punctuation_dropdown = self._add_dropdown_row(
+            0,
+            "句読点の読み上げ",
+            [label for label, _value in PUNCTUATION_CHOICES],
+            parent=punctuation_grid,
+        )
+        self.punctuation_dropdown.set_selected(0)
+
+        self.spelling_check = Gtk.CheckButton(label="1文字ずつ綴って読む (spelling)")
+        advanced_box.append(self.spelling_check)
+        self.ssml_check = Gtk.CheckButton(label="テキストを SSML として解釈する")
+        advanced_box.append(self.ssml_check)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         root.append(actions)
 
-        speak = Gtk.Button(label="▶ 読み上げ")
-        speak.add_css_class("suggested-action")
-        speak.connect("clicked", self.on_speak)
-        actions.append(speak)
+        self.speak_button = self._add_button(
+            actions, "▶ 読み上げ", self.on_speak, css_class="suggested-action"
+        )
+        self.pause_button = self._add_button(actions, "⏸ 一時停止", self.on_pause)
+        self.resume_button = self._add_button(actions, "▶ 再開", self.on_resume)
+        self.stop_button = self._add_button(actions, "⏹ 現在を停止", self.on_stop)
+        self.cancel_button = self._add_button(actions, "⏹ すべて停止", self.on_cancel)
+        self.refresh_button = self._add_button(actions, "↻ 再接続・再取得", self.on_refresh)
 
-        stop = Gtk.Button(label="■ 停止")
-        stop.connect("clicked", self.on_stop)
-        actions.append(stop)
-
-        refresh = Gtk.Button(label="↻ 再接続・再取得")
-        refresh.connect("clicked", self.on_refresh)
-        actions.append(refresh)
+        self.count_label = Gtk.Label(label="")
+        self.count_label.set_xalign(0)
+        root.append(self.count_label)
 
         self.status = Gtk.Label(label="Speech Dispatcher に接続しています…")
         self.status.set_xalign(0)
         self.status.set_wrap(True)
+        self.status.set_selectable(True)
         root.append(self.status)
 
-        self.module_dropdown.connect("notify::selected", self.on_module_changed)
+        self.on_text_changed(self.text_view.get_buffer())
+        self._set_connected(False)
         self.connect("close-request", self.on_close)
+        self._install_shortcuts()
         self.connect_dispatcher()
 
-    def connect_dispatcher(self):
+    # ------------------------------------------------------------------ UI helpers
+
+    def _add_dropdown_row(
+        self,
+        row: int,
+        title: str,
+        labels: list[str],
+        on_changed: Any = None,
+        *,
+        parent: Any = None,
+    ) -> Any:
+        grid = self.grid if parent is None else parent
+        label = Gtk.Label(label=title, xalign=0)
+        grid.attach(label, 0, row, 1, 1)
+        dropdown = Gtk.DropDown.new_from_strings(labels)
+        dropdown.set_hexpand(True)
+        grid.attach(dropdown, 1, row, 2, 1)
+        if on_changed is not None:
+            dropdown.connect("notify::selected", on_changed)
+        return dropdown
+
+    def _add_scale_row(self, row: int, title: str, initial: Any) -> tuple[Any, Any]:
+        label = Gtk.Label(label=title, xalign=0)
+        self.grid.attach(label, 0, row, 1, 1)
+        scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, MIN_SSIP_VALUE, MAX_SSIP_VALUE, 1
+        )
+        scale.set_value(clamp_ssip_value(int(initial)))
+        scale.set_digits(0)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        self.grid.attach(scale, 1, row, 1, 1)
+        value_label = Gtk.Label(xalign=1.0)
+        value_label.set_width_chars(5)
+        self.grid.attach(value_label, 2, row, 1, 1)
+        self._update_scale_label(scale, value_label)
+        scale.connect("value-changed", self._on_scale_changed, value_label)
+        return scale, value_label
+
+    def _add_button(
+        self,
+        box: Any,
+        label: str,
+        callback: Any,
+        *,
+        css_class: str | None = None,
+    ) -> Any:
+        button = Gtk.Button(label=label)
+        if css_class:
+            button.add_css_class(css_class)
+        button.connect("clicked", callback)
+        box.append(button)
+        return button
+
+    def _install_shortcuts(self) -> None:
+        controller = Gtk.EventControllerKey()
+        controller.connect("key-pressed", self.on_key_pressed)
+        self.add_controller(controller)
+
+    def _update_scale_label(self, scale: Any, value_label: Any) -> None:
+        value = int(round(scale.get_value()))
+        value_label.set_text(f"{value:+d}")
+
+    def _on_scale_changed(self, scale: Any, value_label: Any) -> None:
+        self._update_scale_label(scale, value_label)
+
+    def _set_connected(self, connected: bool) -> None:
+        self._connected = connected
+        for button in (
+            self.speak_button,
+            self.pause_button,
+            self.resume_button,
+            self.stop_button,
+            self.cancel_button,
+        ):
+            button.set_sensitive(connected)
+
+    def _set_status(self, text: str) -> None:
+        self.status.set_text(text)
+
+    def _handle_error(self, prefix: str, exc: Exception) -> None:
+        self._set_status(f"{prefix}: {exc}")
+        if speechd is not None and isinstance(exc, getattr(speechd, "SSIPCommunicationError", ())):
+            self._set_connected(False)
+
+    def _client(self) -> Any:
+        if self.client is None:
+            self._set_status("Speech Dispatcher に接続されていません。↻ 再接続してください。")
+            return None
+        return self.client
+
+    # --------------------------------------------------------------- state queries
+
+    def _selected_index(self, dropdown: Any) -> int:
+        return int(dropdown.get_selected())
+
+    def _current_module(self) -> str | None:
+        index = self._selected_index(self.module_dropdown)
+        if 0 <= index < len(self.modules):
+            return self.modules[index]
+        return None
+
+    def _current_language(self) -> str | None:
+        index = self._selected_index(self.language_dropdown)
+        if 0 <= index < len(self.languages):
+            return self.languages[index]
+        return None
+
+    def _selected_voice(self) -> tuple[str, str | None, str | None] | None:
+        index = self._selected_index(self.voice_dropdown)
+        if 0 < index <= len(self.voices):
+            return self.voices[index - 1]
+        return None
+
+    def _selected_punctuation(self) -> str | None:
+        index = self._selected_index(self.punctuation_dropdown)
+        if 0 <= index < len(PUNCTUATION_CHOICES):
+            return PUNCTUATION_CHOICES[index][1]
+        return None
+
+    # ------------------------------------------------------------------- connection
+
+    def connect_dispatcher(self) -> None:
+        self._close_client()
+        self._set_connected(False)
+        if speechd is None:
+            self._set_status(
+                "接続エラー: python3-speechd が見つかりません。\n"
+                "speech-dispatcher / python3-speechd パッケージをインストールしてください。"
+            )
+            return
+
+        self._set_status("Speech Dispatcher に接続しています…")
+        previous_updating = self._updating
+        self._updating = True
         try:
-            if self.client:
-                try:
-                    self.client.close()
-                except Exception:
-                    pass
-            self.client = speechd.SSIPClient("gtk4-speech-reader")
-            self.modules = list(self.client.list_output_modules())
-            if not self.modules:
+            self.client = speechd.SSIPClient(
+                self.client_name,
+                address=self.address,
+                autospawn=self.autospawn,
+            )
+            modules = [str(module) for module in self.client.list_output_modules()]
+            self.modules = modules
+            if not modules:
                 self.module_dropdown.set_model(Gtk.StringList.new(["モジュールなし"]))
-                self.status.set_text(
+                self._set_status(
                     "接続できましたが出力モジュールがありません。"
-                    "Speech Dispatcherのモジュール設定を確認してください。"
+                    "Speech Dispatcher のモジュール設定を確認してください。"
                 )
                 return
 
-            self.module_dropdown.set_model(Gtk.StringList.new(self.modules))
-            current = self.client.get_output_module()
-            self.module_dropdown.set_selected(
-                self.modules.index(current) if current in self.modules else 0
-            )
-            self.status.set_text("Speech Dispatcher に接続しました。")
-            self.refresh_voices()
+            warnings: list[str] = []
+            requested_module = self.preferred_module
+            self.preferred_module = None
+            if requested_module and requested_module in modules:
+                selected_module = requested_module
+            else:
+                if requested_module:
+                    warnings.append(
+                        f"指定された出力モジュール {requested_module!r} が見つかりません。"
+                    )
+                current = self.client.get_output_module()
+                selected_module = current if current in modules else modules[0]
+
+            self.module_dropdown.set_model(Gtk.StringList.new(modules))
+            self.module_dropdown.set_selected(modules.index(selected_module))
+            self.client.set_output_module(selected_module)
+            self._active_module = selected_module
+
+            selected_language = self._reload_languages_and_voices(self.preferred_language)
+            self.preferred_language = None
+            self._active_language = selected_language
+            self._set_connected(True)
+            status = f"Speech Dispatcher に接続しました（モジュール: {selected_module}）。"
+            if warnings:
+                status += " " + " ".join(warnings)
+            self._set_status(status)
         except Exception as exc:
-            self.status.set_text(
-                f"接続エラー: {exc}\n"
-                "speech-dispatcher が起動しているか確認してください。"
+            self._set_status(
+                f"接続エラー: {exc}\nSpeech Dispatcher が起動しているか確認してください。"
             )
+            self._close_client()
+            self._set_connected(False)
+        finally:
+            self._updating = previous_updating
 
-    def on_refresh(self, _button):
-        self.connect_dispatcher()
+    def _reload_languages_and_voices(self, preferred_language: str | None = None) -> str | None:
+        client = self.client
+        if client is None:
+            return None
 
-    def on_module_changed(self, dropdown, _pspec):
-        if not self.client or not self.modules:
-            return
-        index = dropdown.get_selected()
-        if index >= len(self.modules):
-            return
+        all_voices: list[tuple[str, str | None, str | None]] = []
         try:
-            self.client.set_output_module(self.modules[index])
-            self.refresh_voices()
-            self.status.set_text("出力モジュール: " + self.modules[index])
-        except Exception as exc:
-            self.status.set_text("モジュール切替エラー: " + str(exc))
+            all_voices = dedupe_voices(client.list_synthesis_voices())
+        except Exception:
+            all_voices = []
 
-    def refresh_voices(self):
-        self.voices = []
+        current_language: str | None = None
+        if self.languages:
+            current_language = self._current_language()
+        if not current_language:
+            try:
+                current_language = client.get_language()
+            except Exception:
+                current_language = None
+
+        languages: list[str] = []
+
+        def add_language(code: str | None) -> None:
+            if code and code not in languages:
+                languages.append(code)
+
+        add_language(preferred_language)
+        add_language(current_language)
+        for voice in all_voices:
+            add_language(voice[1])
+        for code in DEFAULT_LANGUAGES:
+            add_language(code)
+
+        if preferred_language and preferred_language in languages:
+            target_language = preferred_language
+        elif current_language and current_language in languages:
+            target_language = current_language
+        elif "ja" in languages:
+            target_language = "ja"
+        else:
+            target_language = languages[0]
+
+        self.languages = languages
+        previous_updating = self._updating
+        self._updating = True
         try:
-            self.client.set_language("ja")
-            self.voices = list(self.client.list_synthesis_voices("ja"))
+            self.language_dropdown.set_model(
+                Gtk.StringList.new([language_label(code) for code in languages])
+            )
+            self.language_dropdown.set_selected(languages.index(target_language))
+        finally:
+            self._updating = previous_updating
+
+        client.set_language(target_language)
+        self.refresh_voices()
+        return target_language
+
+    def refresh_voices(self) -> None:
+        client = self.client
+        if client is None:
+            return
+
+        previous_selected = None
+        voice = self._selected_voice()
+        if voice is not None:
+            previous_selected = voice[0]
+        target_name = self._pending_voice or previous_selected
+
+        voices: list[tuple[str, str | None, str | None]] = []
+        try:
+            language = self._current_language()
+            raw_voices = (
+                client.list_synthesis_voices(language)
+                if language
+                else client.list_synthesis_voices()
+            )
+            voices = dedupe_voices(raw_voices)
+        except Exception:
+            voices = []
+        self.voices = voices
+
+        labels = ["既定音声"] + [format_voice_label(item) for item in voices]
+        selected = 0
+        if target_name:
+            for index, item in enumerate(voices):
+                if item[0] == target_name:
+                    selected = index + 1
+                    break
+
+        previous_updating = self._updating
+        self._updating = True
+        try:
+            self.voice_dropdown.set_model(Gtk.StringList.new(labels))
+            self.voice_dropdown.set_selected(selected)
+        finally:
+            self._updating = previous_updating
+        self._pending_voice = None
+
+    def _close_client(self) -> None:
+        if self.client is None:
+            return
+        client = self.client
+        self.client = None
+        self._active_module = None
+        self._active_language = None
+        try:
+            client.close()
         except Exception:
             pass
 
-        labels = ["既定音声"]
-        for voice in self.voices:
-            # python3-speechd returns voice tuples: name, language, variant.
-            name, language, variant = (list(voice) + ["", "", ""])[:3]
-            detail = " / ".join(x for x in (language, variant) if x)
-            labels.append(name + (f" ({detail})" if detail else ""))
-        self.voice_dropdown.set_model(Gtk.StringList.new(labels))
-        self.voice_dropdown.set_selected(0)
+    # --------------------------------------------------------------- control events
 
-    def on_speak(self, _button):
-        if not self.client:
-            self.status.set_text("Speech Dispatcher に接続されていません。")
+    def on_text_changed(self, buffer: Any) -> None:
+        start, end = buffer.get_bounds()
+        text = buffer.get_text(start, end, True)
+        self.count_label.set_text(f"文字数: {len(text)}")
+
+    def on_refresh(self, _button: Any) -> None:
+        self.connect_dispatcher()
+
+    def on_module_changed(self, dropdown: Any, _pspec: Any) -> None:
+        if self._updating or self.client is None or not self.modules:
+            return
+        index = self._selected_index(dropdown)
+        if not 0 <= index < len(self.modules):
+            return
+        module = self.modules[index]
+        try:
+            keep_language = self._current_language()
+            self.client.set_output_module(module)
+            self._active_module = module
+            language = self._reload_languages_and_voices(keep_language)
+            self._active_language = language
+            self._set_status(f"出力モジュールを {module} に変更しました。")
+        except Exception as exc:
+            self._handle_error("モジュール切替エラー", exc)
+
+    def on_language_changed(self, _dropdown: Any, _pspec: Any) -> None:
+        if self._updating or self.client is None:
+            return
+        language = self._current_language()
+        if not language:
+            return
+        try:
+            self.client.set_language(language)
+            self._active_language = language
+            self.refresh_voices()
+            self._set_status(f"言語を {language_label(language)} に変更しました。")
+        except Exception as exc:
+            self._handle_error("言語切替エラー", exc)
+
+    def _apply_speech_settings(self) -> bool:
+        client = self._client()
+        if client is None:
+            return False
+        selected_module = self._current_module()
+        if selected_module and selected_module != self._active_module:
+            client.set_output_module(selected_module)
+            self._active_module = selected_module
+        language = self._current_language()
+        if language and language != self._active_language:
+            client.set_language(language)
+            self._active_language = language
+
+        client.set_rate(int(round(self.rate_scale.get_value())))
+        client.set_pitch(int(round(self.pitch_scale.get_value())))
+        client.set_volume(int(round(self.volume_scale.get_value())))
+
+        punctuation = self._selected_punctuation()
+        if punctuation is not None:
+            client.set_punctuation(punctuation)
+        client.set_spelling(bool(self.spelling_check.get_active()))
+        if speechd is not None:
+            data_mode = (
+                speechd.DataMode.SSML if self.ssml_check.get_active() else speechd.DataMode.TEXT
+            )
+            client.set_data_mode(data_mode)
+
+        voice = self._selected_voice()
+        if voice is not None:
+            client.set_synthesis_voice(voice[0])
+        return True
+
+    def on_speak(self, _button: Any) -> None:
+        if self.client is None:
+            self._set_status("Speech Dispatcher に接続されていません。")
             return
         start, end = self.text_view.get_buffer().get_bounds()
         text = self.text_view.get_buffer().get_text(start, end, True).strip()
         if not text:
-            self.status.set_text("読み上げる文章を入力してください。")
+            self._set_status("読み上げる文章を入力してください。")
             return
         try:
-            module_index = self.module_dropdown.get_selected()
-            if module_index < len(self.modules):
-                self.client.set_output_module(self.modules[module_index])
-            self.client.set_language("ja")
-
-            voice_index = self.voice_dropdown.get_selected()
-            if 0 < voice_index <= len(self.voices):
-                voice = self.voices[voice_index - 1]
-                self.client.set_synthesis_voice(voice[0])
-
-            self.client.set_rate(int(self.rate_scale.get_value()))
-            self.client.speak(text)
-            self.status.set_text("読み上げをSpeech Dispatcherに送信しました。")
+            if not self._apply_speech_settings():
+                return
+            result = self.client.speak(text, callback=self._on_speech_event)
+            message_id = None
+            if isinstance(result, tuple) and len(result) >= 3 and result[2]:
+                message_id = result[2][0]
+            if message_id is not None:
+                self._set_status(
+                    f"読み上げを Speech Dispatcher に送信しました (ID: {message_id})。"
+                )
+            else:
+                self._set_status("読み上げを Speech Dispatcher に送信しました。")
         except Exception as exc:
-            self.status.set_text("読み上げエラー: " + str(exc))
+            self._handle_error("読み上げエラー", exc)
 
-    def on_stop(self, _button):
-        if self.client:
-            try:
-                self.client.cancel()
-                self.status.set_text("停止要求を送信しました。")
-            except Exception as exc:
-                self.status.set_text("停止エラー: " + str(exc))
+    def _on_speech_event(self, event_type: str, **kwargs: Any) -> None:
+        if self._closing or GLib is None:
+            return
+        index_mark = kwargs.get("index_mark")
+        GLib.idle_add(self._apply_speech_event, event_type, index_mark)
 
-    def on_close(self, _window):
-        if self.client:
-            try:
-                self.client.close()
-            except Exception:
-                pass
-            self.client = None
+    def _apply_speech_event(self, event_type: str, index_mark: str | None) -> bool:
+        if self._closing:
+            return False
+        text = SPEECH_EVENT_STATUS.get(event_type, f"イベント: {event_type}")
+        if event_type == "index_marks" and index_mark:
+            text = f"インデックスマークに到達しました: {index_mark}"
+        self._set_status(text)
+        return False
+
+    def on_pause(self, _button: Any) -> None:
+        client = self._client()
+        if client is None:
+            return
+        try:
+            client.pause()
+            self._set_status("一時停止を要求しました。")
+        except Exception as exc:
+            self._handle_error("一時停止エラー", exc)
+
+    def on_resume(self, _button: Any) -> None:
+        client = self._client()
+        if client is None:
+            return
+        try:
+            client.resume()
+            self._set_status("再開を要求しました。")
+        except Exception as exc:
+            self._handle_error("再開エラー", exc)
+
+    def on_stop(self, _button: Any) -> None:
+        """Stop only the utterance currently playing; queued messages continue."""
+        client = self._client()
+        if client is None:
+            return
+        try:
+            client.stop()
+            self._set_status("現在の読み上げを停止しました。")
+        except Exception as exc:
+            self._handle_error("停止エラー", exc)
+
+    def on_cancel(self, _button: Any) -> None:
+        """Discard the current utterance and everything queued."""
+        client = self._client()
+        if client is None:
+            return
+        try:
+            client.cancel()
+            self._set_status("読み上げをすべて停止・キャンセルしました。")
+        except Exception as exc:
+            self._handle_error("キャンセルエラー", exc)
+
+    def on_key_pressed(self, _controller: Any, keyval: int, _keycode: int, state: Any) -> bool:
+        if Gdk is None:
+            return False
+        control = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if control and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.on_speak(None)
+            return True
+        if control and keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            self.on_refresh(None)
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self.on_cancel(None)
+            return True
+        return False
+
+    def on_close(self, _window: Any) -> bool:
+        self._closing = True
+        self._close_client()
         return False
 
 
-class ReaderApp(Gtk.Application):
-    def __init__(self):
+class ReaderApp(_ApplicationBase):
+    def __init__(self, options: argparse.Namespace | None = None) -> None:
         super().__init__(
-            application_id="org.example.SpeechDispatcherReader",
-            flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.DEFAULT_FLAGS if Gio is not None else 0,
         )
+        self.options = options
 
-    def do_activate(self):
+    def do_activate(self) -> None:
         window = self.props.active_window
         if window is None:
-            window = ReaderWindow(self)
+            window = ReaderWindow(self, options=self.options)
         window.present()
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="GTK4 reader client for Speech Dispatcher.")
+    parser.add_argument(
+        "--address",
+        default=None,
+        help=(
+            "Speech Dispatcher address (unix:/path or inet:host:port); "
+            "default uses the client library."
+        ),
+    )
+    parser.add_argument(
+        "--autospawn",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Whether to let the client library autospawn speech-dispatcher.",
+    )
+    parser.add_argument("--client-name", default=DEFAULT_CLIENT_NAME, help="SSIP client name.")
+    parser.add_argument("--module", default=None, help="Initial output module name.")
+    parser.add_argument("--language", default=None, help="Initial language code, e.g. ja.")
+    parser.add_argument("--voice", default=None, help="Initial synthesis voice name.")
+    parser.add_argument("--rate", type=_ssip_range, default=None, help="Initial rate (-100..100).")
+    parser.add_argument(
+        "--pitch", type=_ssip_range, default=None, help="Initial pitch (-100..100)."
+    )
+    parser.add_argument(
+        "--volume", type=_ssip_range, default=None, help="Initial volume (-100..100)."
+    )
+    parser.add_argument("--text", default=None, help="Initial text shown in the editor.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if Gtk is None or Gio is None:
+        print(
+            "app.py requires PyGObject with GTK 4 (python3-gi / gir1.2-gtk-4.0).",
+            file=sys.stderr,
+        )
+        return 1
+    app = ReaderApp(args)
+    return int(app.run([sys.argv[0]]))
+
+
 if __name__ == "__main__":
-    ReaderApp().run()
+    raise SystemExit(main())
