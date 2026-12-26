@@ -9,8 +9,9 @@ shows the asynchronous message events reported by the server.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 try:
@@ -191,7 +192,9 @@ class ReaderWindow(_WindowBase):
 
         self.text_view = Gtk.TextView()
         self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        initial_text = getattr(options, "text", None) or DEFAULT_TEXT
+        initial_text = getattr(options, "text", None)
+        if initial_text is None:
+            initial_text = DEFAULT_TEXT
         self.text_view.get_buffer().set_text(initial_text)
         self.text_view.get_buffer().connect("changed", self.on_text_changed)
         scroll = Gtk.ScrolledWindow()
@@ -355,10 +358,35 @@ class ReaderWindow(_WindowBase):
     def _set_status(self, text: str) -> None:
         self.status.set_text(text)
 
+    @contextlib.contextmanager
+    def _suppress_dropdown_changes(self) -> Iterator[None]:
+        """Temporarily ignore ``notify::selected`` while dropdown models are rebuilt."""
+        previous = self._updating
+        self._updating = True
+        try:
+            yield
+        finally:
+            self._updating = previous
+
+    def _clear_dispatcher_state(self, *, connecting: bool = True) -> None:
+        self.modules = []
+        self.languages = []
+        self.voices = []
+        self._active_module = None
+        self._active_language = None
+        placeholder = "取得中…" if connecting else "未接続"
+        with self._suppress_dropdown_changes():
+            self.module_dropdown.set_model(Gtk.StringList.new([placeholder]))
+            self.language_dropdown.set_model(Gtk.StringList.new([placeholder]))
+            self.voice_dropdown.set_model(Gtk.StringList.new(["既定音声"]))
+
     def _handle_error(self, prefix: str, exc: Exception) -> None:
-        self._set_status(f"{prefix}: {exc}")
+        message = f"{prefix}: {exc}"
         if speechd is not None and isinstance(exc, getattr(speechd, "SSIPCommunicationError", ())):
+            self._close_client()
             self._set_connected(False)
+            message += "\n↻ 再接続してください。"
+        self._set_status(message)
 
     def _client(self) -> Any:
         if self.client is None:
@@ -398,9 +426,20 @@ class ReaderWindow(_WindowBase):
     # ------------------------------------------------------------------- connection
 
     def connect_dispatcher(self) -> None:
+        # Preserve the current selections across reconnect attempts.
+        if self.preferred_module is None:
+            self.preferred_module = self._current_module()
+        if self.preferred_language is None:
+            self.preferred_language = self._current_language()
+        selected_voice = self._selected_voice()
+        if self._pending_voice is None and selected_voice is not None:
+            self._pending_voice = selected_voice[0]
+
         self._close_client()
+        self._clear_dispatcher_state()
         self._set_connected(False)
         if speechd is None:
+            self._clear_dispatcher_state(connecting=False)
             self._set_status(
                 "接続エラー: python3-speechd が見つかりません。\n"
                 "speech-dispatcher / python3-speechd パッケージをインストールしてください。"
@@ -408,69 +447,65 @@ class ReaderWindow(_WindowBase):
             return
 
         self._set_status("Speech Dispatcher に接続しています…")
-        previous_updating = self._updating
-        self._updating = True
-        try:
-            self.client = speechd.SSIPClient(
-                self.client_name,
-                address=self.address,
-                autospawn=self.autospawn,
-            )
-            modules = [str(module) for module in self.client.list_output_modules()]
-            self.modules = modules
-            if not modules:
-                self.module_dropdown.set_model(Gtk.StringList.new(["モジュールなし"]))
-                self._set_status(
-                    "接続できましたが出力モジュールがありません。"
-                    "Speech Dispatcher のモジュール設定を確認してください。"
+        with self._suppress_dropdown_changes():
+            try:
+                self.client = speechd.SSIPClient(
+                    self.client_name,
+                    address=self.address,
+                    autospawn=self.autospawn,
                 )
-                return
-
-            warnings: list[str] = []
-            requested_module = self.preferred_module
-            self.preferred_module = None
-            if requested_module and requested_module in modules:
-                selected_module = requested_module
-            else:
-                if requested_module:
-                    warnings.append(
-                        f"指定された出力モジュール {requested_module!r} が見つかりません。"
+                modules = [str(module) for module in self.client.list_output_modules()]
+                self.modules = modules
+                if not modules:
+                    self._clear_dispatcher_state(connecting=False)
+                    self.module_dropdown.set_model(Gtk.StringList.new(["モジュールなし"]))
+                    self._close_client()
+                    self._set_status(
+                        "接続できましたが出力モジュールがありません。"
+                        "Speech Dispatcher のモジュール設定を確認してください。"
                     )
-                current = self.client.get_output_module()
-                selected_module = current if current in modules else modules[0]
+                    return
 
-            self.module_dropdown.set_model(Gtk.StringList.new(modules))
-            self.module_dropdown.set_selected(modules.index(selected_module))
-            self.client.set_output_module(selected_module)
-            self._active_module = selected_module
+                warnings: list[str] = []
+                requested_module = self.preferred_module
+                if requested_module and requested_module in modules:
+                    selected_module = requested_module
+                else:
+                    if requested_module:
+                        warnings.append(
+                            f"指定された出力モジュール {requested_module!r} が見つかりません。"
+                        )
+                    current = self.client.get_output_module()
+                    selected_module = current if current in modules else modules[0]
 
-            selected_language = self._reload_languages_and_voices(self.preferred_language)
-            self.preferred_language = None
-            self._active_language = selected_language
-            self._set_connected(True)
-            status = f"Speech Dispatcher に接続しました（モジュール: {selected_module}）。"
-            if warnings:
-                status += " " + " ".join(warnings)
-            self._set_status(status)
-        except Exception as exc:
-            self._set_status(
-                f"接続エラー: {exc}\nSpeech Dispatcher が起動しているか確認してください。"
-            )
-            self._close_client()
-            self._set_connected(False)
-        finally:
-            self._updating = previous_updating
+                self.module_dropdown.set_model(Gtk.StringList.new(modules))
+                self.module_dropdown.set_selected(modules.index(selected_module))
+                self.client.set_output_module(selected_module)
+                self._active_module = selected_module
+
+                selected_language = self._reload_languages_and_voices(self.preferred_language)
+                self._active_language = selected_language
+                self._set_connected(True)
+                self.preferred_module = None
+                self.preferred_language = None
+                status = f"Speech Dispatcher に接続しました（モジュール: {selected_module}）。"
+                if warnings:
+                    status += " " + " ".join(warnings)
+                self._set_status(status)
+            except Exception as exc:
+                self._close_client()
+                self._clear_dispatcher_state(connecting=False)
+                self._set_connected(False)
+                self._set_status(
+                    f"接続エラー: {exc}\nSpeech Dispatcher が起動しているか確認してください。"
+                )
 
     def _reload_languages_and_voices(self, preferred_language: str | None = None) -> str | None:
         client = self.client
         if client is None:
             return None
 
-        all_voices: list[tuple[str, str | None, str | None]] = []
-        try:
-            all_voices = dedupe_voices(client.list_synthesis_voices())
-        except Exception:
-            all_voices = []
+        all_voices = dedupe_voices(client.list_synthesis_voices())
 
         current_language: str | None = None
         if self.languages:
@@ -504,15 +539,11 @@ class ReaderWindow(_WindowBase):
             target_language = languages[0]
 
         self.languages = languages
-        previous_updating = self._updating
-        self._updating = True
-        try:
+        with self._suppress_dropdown_changes():
             self.language_dropdown.set_model(
                 Gtk.StringList.new([language_label(code) for code in languages])
             )
             self.language_dropdown.set_selected(languages.index(target_language))
-        finally:
-            self._updating = previous_updating
 
         client.set_language(target_language)
         self.refresh_voices()
@@ -529,17 +560,11 @@ class ReaderWindow(_WindowBase):
             previous_selected = voice[0]
         target_name = self._pending_voice or previous_selected
 
-        voices: list[tuple[str, str | None, str | None]] = []
-        try:
-            language = self._current_language()
-            raw_voices = (
-                client.list_synthesis_voices(language)
-                if language
-                else client.list_synthesis_voices()
-            )
-            voices = dedupe_voices(raw_voices)
-        except Exception:
-            voices = []
+        language = self._current_language()
+        raw_voices = (
+            client.list_synthesis_voices(language) if language else client.list_synthesis_voices()
+        )
+        voices = dedupe_voices(raw_voices)
         self.voices = voices
 
         labels = ["既定音声"] + [format_voice_label(item) for item in voices]
@@ -550,13 +575,9 @@ class ReaderWindow(_WindowBase):
                     selected = index + 1
                     break
 
-        previous_updating = self._updating
-        self._updating = True
-        try:
+        with self._suppress_dropdown_changes():
             self.voice_dropdown.set_model(Gtk.StringList.new(labels))
             self.voice_dropdown.set_selected(selected)
-        finally:
-            self._updating = previous_updating
         self._pending_voice = None
 
     def _close_client(self) -> None:
@@ -802,7 +823,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     app = ReaderApp(args)
-    return int(app.run([sys.argv[0]]))
+    program = sys.argv[0] if sys.argv else "speech-dispatcher-reader"
+    return int(app.run([program]))
 
 
 if __name__ == "__main__":

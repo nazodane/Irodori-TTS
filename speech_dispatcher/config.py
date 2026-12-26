@@ -172,6 +172,15 @@ class ServerConfig:
                 f"Unsupported t_schedule_mode: {self.t_schedule_mode!r} "
                 "(expected 'linear', 'nonuniform', or 'sway')."
             )
+        if self.cfg_guidance_mode.strip().lower() not in {"independent", "alternating"}:
+            raise ValueError(
+                f"Unsupported cfg_guidance_mode: {self.cfg_guidance_mode!r} "
+                "(expected 'independent' or 'alternating')."
+            )
+        for name in ("cfg_scale_text", "cfg_scale_speaker", "cfg_scale_voice", "cfg_scale_style"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and nonnegative, got {value!r}")
         if self.num_steps is not None and self.num_steps <= 0:
             raise ValueError(f"num_steps must be positive, got {self.num_steps!r}")
 
@@ -281,6 +290,11 @@ def volume_to_gain(volume: float) -> float:
     """Map Speech Dispatcher volume (-100..+100, default +100) to linear gain (0.0..1.0)."""
     clamped = max(-100.0, min(100.0, float(volume)))
     return (clamped + 100.0) / 200.0
+
+
+def default_precision_for_device(device: str) -> str:
+    """Return the inference precision used when the config leaves it unset."""
+    return "fp16" if device.startswith("cuda") else "fp32"
 
 
 def apply_text_prefix(text: str, prefix: str, suffix: str = "") -> str:

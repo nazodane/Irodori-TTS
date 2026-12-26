@@ -3,7 +3,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+
+REQUESTED_PYTHON="${PYTHON_BIN:-python3}"
+if ! PYTHON_BIN="$(command -v "${REQUESTED_PYTHON}" 2>/dev/null)" || [[ ! -x "${PYTHON_BIN}" ]]; then
+  echo "Python interpreter not found or not executable: ${REQUESTED_PYTHON}" >&2
+  exit 1
+fi
 
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 SPD_DIR="${XDG_CONFIG_HOME}/speech-dispatcher"
@@ -43,6 +48,7 @@ escape_sed() {
 
 PYTHON_ESC="$(escape_sed "$PYTHON_BIN")"
 REPO_ESC="$(escape_sed "$REPO_ROOT")"
+CONFIG_PATH_ESC="$(escape_sed "${IRODORI_SPD_DIR}/config.json")"
 
 mkdir -p "$SPD_MODULES_DIR" "$IRODORI_SPD_DIR"
 
@@ -78,6 +84,7 @@ if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
   sed \
     -e "s|__PYTHON__|${PYTHON_ESC}|g" \
     -e "s|__REPO_ROOT__|${REPO_ESC}|g" \
+    -e "s|__CONFIG_PATH__|${CONFIG_PATH_ESC}|g" \
     "${SCRIPT_DIR}/irodori-tts-spd.service" > "${SYSTEMD_USER_DIR}/irodori-tts-spd.service"
   echo "Wrote ${SYSTEMD_USER_DIR}/irodori-tts-spd.service"
 fi

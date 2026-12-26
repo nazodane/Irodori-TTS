@@ -32,7 +32,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from speech_dispatcher.config import ServerConfig, apply_text_prefix  # noqa: E402
+from speech_dispatcher.config import (  # noqa: E402
+    ServerConfig,
+    apply_text_prefix,
+    default_precision_for_device,
+)
 
 DEFAULT_VERIFY_TEXT = "本日は晴天なり。設定が正しく反映されているか、確認しています。"
 DEFAULT_CONFIG = REPO_ROOT / "speech_dispatcher" / "config.example.json"
@@ -336,7 +340,11 @@ def score_candidate(spec: PresetSpec, metrics: dict[str, float]) -> float:
         return round(score, 2)
 
     assert spec.f0_target is not None
-    f0 = metrics["cep_f0"] if metrics["periodic"] >= 20.0 and metrics["cep_f0"] > 0 else metrics["yin_f0"]
+    f0 = (
+        metrics["cep_f0"]
+        if metrics["periodic"] >= 20.0 and metrics["cep_f0"] > 0
+        else metrics["yin_f0"]
+    )
     if f0 <= 0:
         score -= 20.0
     else:
@@ -450,9 +458,7 @@ def measure_audio(wav: Any, sr: int) -> dict[str, float]:
     }
 
 
-def save_spectrogram_grid(
-    items: list[tuple[str, Path, dict[str, float]]], out_png: Path
-) -> None:
+def save_spectrogram_grid(items: list[tuple[str, Path, dict[str, float]]], out_png: Path) -> None:
     """Save a 2-column mel-spectrogram grid annotated with each preset's acoustic metrics."""
     import librosa
     import matplotlib
@@ -541,6 +547,22 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.candidates <= 0:
         raise ValueError(f"--candidates must be positive, got {args.candidates}")
+    if args.audit_only and args.apply:
+        raise ValueError("--apply cannot be combined with --audit-only.")
+
+    cfg = ServerConfig.load(args.config)
+    spec_by_name = {spec.name: spec for spec in PRESET_SPECS}
+    selected = list(dict.fromkeys(args.voices if args.voices else cfg.voices.keys()))
+    if not selected:
+        raise ValueError("No voice presets selected.")
+    if args.audit_only:
+        unknown = [name for name in selected if name not in cfg.voices]
+        if unknown:
+            raise ValueError(f"Unknown voice profile(s) in config: {', '.join(unknown)}")
+    else:
+        unknown = [name for name in selected if name not in spec_by_name]
+        if unknown:
+            raise ValueError(f"Unknown preset spec(s): {', '.join(unknown)}")
 
     import numpy as np
     import soundfile as sf
@@ -553,20 +575,17 @@ def main(argv: list[str] | None = None) -> int:
         download_hf_checkpoint,
     )
 
-    cfg = ServerConfig.load(args.config)
-    spec_by_name = {spec.name: spec for spec in PRESET_SPECS}
-    selected = args.voices if args.voices else list(cfg.voices.keys())
-
-    if args.hf_checkpoint if hasattr(args, "hf_checkpoint") else False:
-        pass
-    ckpt = (
-        str(Path(cfg.checkpoint).expanduser().resolve())
-        if cfg.checkpoint is not None
-        else str(download_hf_checkpoint(cfg.hf_checkpoint))
-    )
+    if cfg.checkpoint is not None:
+        ckpt_file = Path(cfg.checkpoint).expanduser().resolve()
+        if not ckpt_file.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {ckpt_file}")
+        ckpt = str(ckpt_file)
+    else:
+        assert cfg.hf_checkpoint is not None
+        ckpt = str(download_hf_checkpoint(cfg.hf_checkpoint))
     model_device = cfg.model_device or default_runtime_device()
     codec_device = cfg.codec_device or model_device
-    default_precision = "fp16" if model_device.startswith("cuda") else "fp32"
+    default_precision = default_precision_for_device(model_device)
     runtime = InferenceRuntime.from_key(
         RuntimeKey(
             checkpoint=ckpt,
@@ -642,7 +661,9 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.apply:
                 DEFAULT_VOICES_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ref_path, DEFAULT_VOICES_DIR / f"{name}.wav")
+                dest = DEFAULT_VOICES_DIR / f"{name}.wav"
+                shutil.copy2(ref_path, dest)
+                print(f"Copied {dest}", flush=True)
 
     print("\n=== VERIFY ON UNSEEN SENTENCE ===", flush=True)
     for name in selected:

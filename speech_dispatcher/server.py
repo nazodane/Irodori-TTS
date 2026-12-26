@@ -10,11 +10,13 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import select
 import signal
 import socket
 import socketserver
+import stat
 import sys
 import threading
 import time
@@ -31,12 +33,14 @@ from speech_dispatcher.config import (  # noqa: E402
     ServerConfig,
     apply_text_prefix,
     default_config_path,
+    default_precision_for_device,
     default_socket_path,
     rate_to_duration_scale,
     volume_to_gain,
 )
 
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB safety cap per JSON command line.
+CLIENT_IO_TIMEOUT = 30.0
 
 
 def encode_pcm16_wav_bytes(audio_tensor: Any, sample_rate: int, gain: float = 1.0) -> bytes:
@@ -87,6 +91,8 @@ def _read_json_line(conn: socket.socket) -> dict[str, Any]:
             break
         nl = chunk.find(b"\n")
         if nl != -1:
+            if len(buf) + nl > MAX_REQUEST_BYTES:
+                raise ValueError(f"Request line exceeded {MAX_REQUEST_BYTES} bytes.")
             buf.extend(chunk[:nl])
             break
         buf.extend(chunk)
@@ -94,10 +100,44 @@ def _read_json_line(conn: socket.socket) -> dict[str, Any]:
             raise ValueError(f"Request line exceeded {MAX_REQUEST_BYTES} bytes.")
     if not buf:
         raise ValueError("Empty request.")
-    obj = json.loads(buf.decode("utf-8"))
+    try:
+        obj = json.loads(buf.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid request JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError("Request JSON must be an object.")
     return obj
+
+
+def _request_float(req: dict[str, Any], key: str, default: float) -> float:
+    value = req.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"'{key}' must be a number.")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"'{key}' must be finite.")
+    return result
+
+
+def _prepare_socket_path(sock_path: Path) -> None:
+    """Create the socket parent and remove a stale socket without deleting real files."""
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if not sock_path.exists() and not sock_path.is_symlink():
+        return
+    if not stat.S_ISSOCK(sock_path.lstat().st_mode):
+        raise RuntimeError(f"Socket path exists and is not a Unix socket: {sock_path}")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(str(sock_path))
+    except (ConnectionRefusedError, FileNotFoundError):
+        sock_path.unlink()
+        return
+    except OSError as exc:
+        raise RuntimeError(f"Cannot probe existing socket {sock_path}: {exc}") from exc
+    finally:
+        probe.close()
+    raise RuntimeError(f"A server is already listening on {sock_path}")
 
 
 class SynthesisEngine:
@@ -115,7 +155,10 @@ class SynthesisEngine:
         self._lock = threading.Lock()
 
         if config.checkpoint is not None:
-            ckpt_path = str(Path(config.checkpoint).expanduser().resolve())
+            ckpt_file = Path(config.checkpoint).expanduser().resolve()
+            if not ckpt_file.is_file():
+                raise FileNotFoundError(f"Checkpoint file not found: {ckpt_file}")
+            ckpt_path = str(ckpt_file)
         else:
             assert config.hf_checkpoint is not None
             print(f"[irodori-spd] Resolving checkpoint: {config.hf_checkpoint}", flush=True)
@@ -123,7 +166,7 @@ class SynthesisEngine:
 
         model_device = config.model_device or default_runtime_device()
         codec_device = config.codec_device or model_device
-        default_precision = "fp16" if model_device.startswith("cuda") else "fp32"
+        default_precision = default_precision_for_device(model_device)
         model_precision = config.model_precision or default_precision
         codec_precision = config.codec_precision or default_precision
 
@@ -223,8 +266,11 @@ class _RequestHandler(socketserver.BaseRequestHandler):
         conn: socket.socket = self.request
         server: _UnixServer = self.server  # type: ignore[assignment]
         try:
+            conn.settimeout(CLIENT_IO_TIMEOUT)
             req = _read_json_line(conn)
             cmd = req.get("cmd", "synthesize")
+            if not isinstance(cmd, str):
+                raise ValueError("'cmd' must be a string.")
 
             if cmd == "ping":
                 _send_json_line(
@@ -257,9 +303,9 @@ class _RequestHandler(socketserver.BaseRequestHandler):
             voice = req.get("voice")
             if voice is not None and not isinstance(voice, str):
                 raise ValueError("'voice' must be a string or null.")
-            rate = float(req.get("rate", 0.0))
-            volume = float(req.get("volume", 100.0))
-            pitch = float(req.get("pitch", 0.0))
+            rate = _request_float(req, "rate", 0.0)
+            volume = _request_float(req, "volume", 100.0)
+            pitch = _request_float(req, "pitch", 0.0)
             language = req.get("language")
             if language is not None and not isinstance(language, str):
                 raise ValueError("'language' must be a string or null.")
@@ -393,9 +439,7 @@ def main(argv: list[str] | None = None) -> int:
     config = _load_config_with_overrides(args)
 
     sock_path = Path(args.socket).expanduser()
-    sock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sock_path.exists():
-        sock_path.unlink()
+    _prepare_socket_path(sock_path)
 
     engine = SynthesisEngine(config)
     server = _UnixServer(str(sock_path), _RequestHandler, engine)

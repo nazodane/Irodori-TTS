@@ -8,21 +8,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import math
 import socket
 import sys
 from pathlib import Path
 from typing import Any
 
+# Allow running directly as `python3 speech_dispatcher/client.py` from any cwd.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-def default_socket_path() -> Path:
-    override = os.environ.get("IRODORI_SPD_SOCKET")
-    if override:
-        return Path(override).expanduser()
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        return Path(runtime_dir) / "irodori-tts-spd.sock"
-    return Path("/tmp") / f"irodori-tts-spd-{os.getuid()}.sock"
+from speech_dispatcher.config import default_socket_path  # noqa: E402
+
+MAX_RESPONSE_HEADER_BYTES = 256 * 1024
 
 
 def _read_header(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
@@ -38,7 +37,14 @@ def _read_header(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
             leftover = chunk[nl + 1 :]
             break
         buf.extend(chunk)
-    header = json.loads(buf.decode("utf-8"))
+        if len(buf) > MAX_RESPONSE_HEADER_BYTES:
+            raise RuntimeError(
+                f"Server response header exceeded {MAX_RESPONSE_HEADER_BYTES} bytes."
+            )
+    try:
+        header = json.loads(buf.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid server response header: {exc}") from exc
     if not isinstance(header, dict):
         raise RuntimeError(f"Invalid server response header: {header!r}")
     return header, leftover
@@ -51,6 +57,7 @@ def send_request(
     timeout: float = 120.0,
 ) -> tuple[dict[str, Any], bytes]:
     """Send one JSON request and return (header, binary body bytes)."""
+    socket_path = Path(socket_path).expanduser()
     if not socket_path.exists():
         raise FileNotFoundError(
             f"Irodori-TTS daemon socket not found: {socket_path}\n"
@@ -63,7 +70,10 @@ def send_request(
         header, leftover = _read_header(sock)
         if not header.get("ok"):
             raise RuntimeError(str(header.get("error", "Unknown server error")))
-        content_length = int(header.get("content_length", 0))
+        raw_length = header.get("content_length", 0)
+        if isinstance(raw_length, bool) or not isinstance(raw_length, int) or raw_length < 0:
+            raise RuntimeError(f"Invalid content_length in server response: {raw_length!r}")
+        content_length = raw_length
         body = bytearray(leftover)
         while len(body) < content_length:
             chunk = sock.recv(min(65536, content_length - len(body)))
@@ -73,6 +83,23 @@ def send_request(
                 )
             body.extend(chunk)
         return header, bytes(body[:content_length])
+
+
+def _finite_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a number, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise argparse.ArgumentTypeError(f"must be finite, got {value!r}")
+    return parsed
+
+
+def _positive_float(value: str) -> float:
+    parsed = _finite_float(value)
+    if parsed <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value!r}")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,20 +112,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=default_socket_path(),
         help="Unix domain socket path of the daemon.",
     )
-    parser.add_argument("--timeout", type=float, default=120.0, help="Socket timeout in seconds.")
+    parser.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=120.0,
+        help="Socket timeout in seconds.",
+    )
     parser.add_argument("--voice", default=None, help="Voice profile name.")
     parser.add_argument(
-        "--rate", type=float, default=0.0, help="Speech Dispatcher rate (-100..100)."
+        "--rate",
+        type=_finite_float,
+        default=0.0,
+        help="Speech Dispatcher rate (-100..100).",
     )
     parser.add_argument(
         "--volume",
-        type=float,
+        type=_finite_float,
         default=100.0,
         help="Speech Dispatcher volume (-100..100).",
     )
     parser.add_argument(
         "--pitch",
-        type=float,
+        type=_finite_float,
         default=0.0,
         help="Speech Dispatcher pitch (-100..100).",
     )

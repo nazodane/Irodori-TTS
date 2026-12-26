@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import shutil
 import socket
 import struct
@@ -24,6 +25,8 @@ from speech_dispatcher.config import (
     ServerConfig,
     VoiceProfile,
     apply_text_prefix,
+    default_precision_for_device,
+    default_socket_path,
     rate_to_duration_scale,
     volume_to_gain,
 )
@@ -88,6 +91,48 @@ class ConfigAndMappingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ServerConfig.from_dict({"checkpoint": None, "hf_checkpoint": None})
 
+    def test_server_config_validates_guidance_and_scales(self) -> None:
+        with self.assertRaisesRegex(ValueError, "cfg_guidance_mode"):
+            ServerConfig.from_dict({"cfg_guidance_mode": "bogus"})
+        with self.assertRaisesRegex(ValueError, "cfg_scale_text"):
+            ServerConfig.from_dict({"cfg_scale_text": -1.0})
+        with self.assertRaisesRegex(ValueError, "cfg_scale_style"):
+            ServerConfig.from_dict({"cfg_scale_style": float("inf")})
+        config = ServerConfig.from_dict({"cfg_guidance_mode": " Alternating "})
+        self.assertEqual(config.cfg_guidance_mode, " Alternating ")
+        self.assertEqual(default_precision_for_device("cuda:0"), "fp16")
+        self.assertEqual(default_precision_for_device("cpu"), "fp32")
+        self.assertEqual(default_precision_for_device("mps"), "fp32")
+
+    def test_default_socket_path_is_shared_with_client(self) -> None:
+        self.assertIs(client.default_socket_path, default_socket_path)
+
+    def test_client_cli_rejects_invalid_numbers(self) -> None:
+        parser = client.build_parser()
+        for args in (
+            ["--rate", "nan"],
+            ["--volume", "inf"],
+            ["--pitch", "loud"],
+            ["--timeout", "0"],
+            ["--timeout", "nan"],
+        ):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(args)
+
+    def test_read_header_handles_leftover_and_rejects_bad_json(self) -> None:
+        left, right = socket.socketpair()
+        try:
+            right.sendall(b'{"ok": true}\nBODY')
+            header, leftover = client._read_header(left)
+            self.assertEqual(header, {"ok": True})
+            self.assertEqual(leftover, b"BODY")
+            right.sendall(b"not json\n")
+            with self.assertRaisesRegex(RuntimeError, "Invalid server response header"):
+                client._read_header(left)
+        finally:
+            left.close()
+            right.close()
+
     def test_example_config_loads_and_resolves_voices(self) -> None:
         example_path = REPO_ROOT / "speech_dispatcher" / "config.example.json"
         cfg = ServerConfig.load(example_path)
@@ -108,6 +153,12 @@ class ConfigAndMappingTests(unittest.TestCase):
         cfg = ServerConfig.load(REPO_ROOT / "speech_dispatcher" / "config.example.json")
         spec_names = {spec.name for spec in tune_voices.PRESET_SPECS}
         self.assertEqual(spec_names, set(cfg.voices.keys()))
+        for spec in tune_voices.PRESET_SPECS:
+            profile = cfg.voices[spec.name]
+            self.assertEqual(profile.style_caption, spec.style_caption, spec.name)
+            self.assertEqual(profile.text_prefix, spec.text_prefix, spec.name)
+            self.assertEqual(profile.text_suffix, spec.text_suffix, spec.name)
+            self.assertAlmostEqual(profile.duration_scale, spec.duration_scale, msg=spec.name)
 
         whisper_spec = next(s for s in tune_voices.PRESET_SPECS if s.name == "whisper_female")
         good_whisper = {
@@ -159,6 +210,18 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.score_candidate(male_spec, good_male),
             tune_voices.score_candidate(male_spec, high_male),
         )
+
+    def test_tune_voices_rejects_invalid_cli_before_loading_model(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        with self.assertRaisesRegex(ValueError, "--apply"):
+            tune_voices.main(["--audit-only", "--apply"])
+        with self.assertRaisesRegex(ValueError, "Unknown voice profile"):
+            tune_voices.main(["--audit-only", "--voices", "missing"])
+        with self.assertRaisesRegex(ValueError, "Unknown preset spec"):
+            tune_voices.main(["--voices", "missing"])
+        with self.assertRaisesRegex(ValueError, "positive"):
+            tune_voices.main(["--candidates", "0"])
 
     def test_generic_conf_voices_match_example_config(self) -> None:
         import re
@@ -344,6 +407,47 @@ class SocketProtocolTests(unittest.TestCase):
         header, _ = client.send_request(self.sock_path, {"cmd": "list_voices"})
         self.assertEqual(header["voices"], list(self.config.voices.keys()))
 
+    def test_request_validation_errors(self) -> None:
+        cases = [
+            ({"cmd": 123}, "'cmd' must be a string."),
+            ({"cmd": "synthesize", "text": "x", "rate": "fast"}, "'rate' must be a number."),
+            ({"cmd": "synthesize", "text": "x", "volume": True}, "'volume' must be a number."),
+            ({"cmd": "synthesize", "text": "x", "pitch": float("nan")}, "'pitch' must be finite."),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                with self.assertRaisesRegex(RuntimeError, re.escape(expected)):
+                    client.send_request(self.sock_path, payload)
+        self.assertEqual(self.engine.calls, [])
+
+    def test_prepare_socket_path_handles_regular_file_stale_and_active_sockets(self) -> None:
+        regular = Path(self.tmp.name) / "regular.txt"
+        regular.write_text("keep", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "not a Unix socket"):
+            server._prepare_socket_path(regular)
+        self.assertEqual(regular.read_text(encoding="utf-8"), "keep")
+
+        stale = Path(self.tmp.name) / "stale.sock"
+        stale_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale_sock.bind(str(stale))
+        stale_sock.close()
+        self.assertTrue(stale.exists())
+        server._prepare_socket_path(stale)
+        self.assertFalse(stale.exists())
+
+        active = Path(self.tmp.name) / "active.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(active))
+            listener.listen(1)
+            with self.assertRaisesRegex(RuntimeError, "already listening"):
+                server._prepare_socket_path(active)
+            self.assertTrue(active.exists())
+        finally:
+            listener.close()
+            if active.exists():
+                active.unlink()
+
     def test_client_cli_streams_wav_over_stdout_with_special_chars(self) -> None:
         sample_text = "-n こんにちは It's $(id) `uname`\n二行目。"
         proc = subprocess.run(
@@ -509,8 +613,12 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertTrue(unit.exists())
         self.assertNotIn("__PYTHON__", mod_conf.read_text(encoding="utf-8"))
         self.assertNotIn("__REPO_ROOT__", mod_conf.read_text(encoding="utf-8"))
-        self.assertNotIn("__PYTHON__", unit.read_text(encoding="utf-8"))
-        self.assertNotIn("__REPO_ROOT__", unit.read_text(encoding="utf-8"))
+        unit_text = unit.read_text(encoding="utf-8")
+        self.assertNotIn("__PYTHON__", unit_text)
+        self.assertNotIn("__REPO_ROOT__", unit_text)
+        self.assertNotIn("__CONFIG_PATH__", unit_text)
+        self.assertIn(str(cfg_json), unit_text)
+        self.assertIn(f"ExecStart={sys.executable} ", unit_text)
         # Running install again must not overwrite an existing config.json.
         sentinel = '{"hf_checkpoint": "custom/repo", "voices": {"default": {}}}\n'
         cfg_json.write_text(sentinel, encoding="utf-8")
@@ -524,6 +632,21 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
         self.assertEqual(cfg_json.read_text(encoding="utf-8"), sentinel)
         self.assertTrue(shutil.which("python3") is not None)
+
+    def test_install_script_rejects_missing_python(self) -> None:
+        xdg_dir = Path(self.tmp.name) / "xdg-invalid"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(xdg_dir)
+        env["PYTHON_BIN"] = "definitely-missing-python-for-test"
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Python interpreter not found", proc.stderr)
 
 
 if __name__ == "__main__":

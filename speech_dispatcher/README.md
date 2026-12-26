@@ -29,7 +29,7 @@ chmod +x speech_dispatcher/install.sh
 ./speech_dispatcher/install.sh --systemd
 ```
 
-利用する Python を指定したい場合は `PYTHON_BIN=/path/to/python ./speech_dispatcher/install.sh` を使ってください。
+利用する Python を指定したい場合は `PYTHON_BIN=/path/to/python ./speech_dispatcher/install.sh` を使ってください（存在しない場合はエラーになり、シェルから解決できる絶対パスが設定に書き込まれます）。`XDG_CONFIG_HOME` を変更している場合も、systemd ユニットにはその配置先の `config.json` が書き込まれます。
 
 ### 2. `~/.config/speech-dispatcher/speechd.conf` を編集
 
@@ -53,6 +53,8 @@ LanguageDefaultModule "ja" "irodori"
 ```bash
 python3 speech_dispatcher/server.py --config ~/.config/irodori-tts-spd/config.json
 ```
+
+起動時にソケットパスの既存ファイルが Unix ソケットでない場合は削除せずエラーにします。別のデーモンが同じソケットで待ち受けている場合も起動を拒否し、古いソケットが残っている場合だけ削除して作り直します。
 
 疎通確認:
 
@@ -130,7 +132,7 @@ python3 speech_dispatcher/app.py --module irodori --language ja --voice calm_fem
 python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こんにちは。"
 ```
 
-`--address` で `unix:/path/to/speechd.sock` や `inet:host:port` を指定でき、`--no-autospawn` で自動起動を止められます。画面では出力モジュール・言語・音声と、速度・声の高さ・音量（`-100..100`）を変更でき、「詳細設定」に句読点の読み上げ・スペリング・SSML モードがあります。`Ctrl+Enter` で読み上げ、`Ctrl+R` で再接続、`Escape` で全停止します。
+`--address` で `unix:/path/to/speechd.sock` や `inet:host:port` を指定でき、`--no-autospawn` で自動起動を止められます。画面では出力モジュール・言語・音声と、速度・声の高さ・音量（`-100..100`）を変更でき、「詳細設定」に句読点の読み上げ・スペリング・SSML モードがあります。音声一覧は選んだ言語で絞り込まれ、再接続時は直前のモジュール・言語・音声の選択を引き継ぎます。`Ctrl+Enter` で読み上げ、`Ctrl+R` で再接続、`Escape` で全停止します。接続が切れた場合はステータスにエラーを表示し、読み上げ操作を無効化します（`Ctrl+R` または「再接続・再取得」で復帰）。
 
 ## パラメータ対応
 
@@ -139,17 +141,31 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 | `rate` | `-100..+100` (`0`) | `duration_scale = base * 2^(-rate/100)`（`0.3..3.0` にクランプ） |
 | `volume` | `-100..+100` (`+100`) | 線形ゲイン `(volume + 100) / 200` を PCM_16 出力へ適用（`-100` は無音） |
 | `pitch` | `-100..+100` (`0`) | 互換のため受理しますが、Irodori-TTS では未使用です |
-| `voice` | `AddVoice` で対応付け | `config.json` の `voices` プロファイルを選択 |
+| `language` | 言語コード | 受理しますが、声の設定は `voices` プロファイルで決まります |
+| `voice` | `AddVoice` で対応付け | `config.json` の `voices` プロファイルを選択（未知の名前は `default`、なければ先頭へフォールバック） |
+
+`client.py` は数値オプション（`--rate` / `--volume` / `--pitch` / `--timeout`）の非数値や `NaN` / 無限大をエラーにします。`server.py` は JSON リクエストの型・有限値を検証し、不正な値にはエラー応答を返します。
 
 ## カスタマイズ（`~/.config/irodori-tts-spd/config.json`）
 
-- `voices.<name>.ref_wav`: 参照音声で声を固定します（`voice_caption` とは併用不可）。
+`config.py` は未知のキー、型違い、非有限値、不正な `t_schedule_mode` / `cfg_guidance_mode`、負の `cfg_scale_*` を読み込み時に拒否します。
+
+- `checkpoint` または `hf_checkpoint`: ローカルチェックポイントか Hugging Face のリポジトリ ID のどちらか一方を指定します（既定は `hf_checkpoint`）。
+- `codec_repo`: 使用する DACVAE コーデックのリポジトリ ID。
+- `model_device` / `codec_device`: 推論デバイス。未指定なら利用可能なデバイスを使います。
+- `model_precision` / `codec_precision`: 未指定（`null`）なら CUDA 環境では `"fp16"`、それ以外では `"fp32"`。
+- `low_vram` / `pin_memory`: VRAM 節約や pinned memory の設定。
+- `voices.<name>.ref_wav`: 参照音声で声を固定します（`voice_caption` とは併用不可）。相対パスは `config.json` のディレクトリ基準です。
 - `voices.<name>.voice_caption`: 声質を文章で指定します。`seed` を固定すると毎回近い声が出やすくなります（完全に同一の話者を固定したい場合は `ref_wav` を推奨）。
 - `voices.<name>.style_caption`: 全体の話し方・雰囲気を指定します。
 - `voices.<name>.text_prefix` / `text_suffix`: 入力が `[` や `<` で始まっていない場合のみ先頭・末尾に付与するタグ（例: `text_prefix: "<whisper>[gentle, breathy]"`, `text_suffix: "</whisper>"`）。
-- `t_schedule_mode`: `"nonuniform"`（既定・24ステップで高速）または `"linear"`（40ステップ）。
-- `low_vram`: VRAM を節約したい場合に `true` にします。
-- `model_precision` / `codec_precision`: 未指定（`null`）なら CUDA 環境では `"fp16"`、CPU では `"fp32"`。
+- `duration_scale`: 声ごとの基本話速倍率（正の有限値）。
+- `t_schedule_mode`: `"nonuniform"`（既定・24ステップで高速）、`"linear"`（40ステップ）、`"sway"`。
+- `num_steps`: RF サンプリングのステップ数（未指定ならモード既定値、正の整数）。
+- `cfg_guidance_mode`: `"independent"` または `"alternating"`。
+- `cfg_scale_text` / `cfg_scale_speaker` / `cfg_scale_voice` / `cfg_scale_style`: ガイダンス強度（有限かつ 0 以上）。
+- `rf_cuda_graph` / `mf_cuda_graph` / `trim_tail`: 推論の高速化・後処理設定。
+- `warmup` / `warmup_text`: 起動時のウォームアップ合成。
 
 ソケットパスを変更したい場合は環境変数 `IRODORI_SPD_SOCKET`、設定ファイルパスを変更したい場合は `IRODORI_SPD_CONFIG` を指定してください。
 
@@ -170,7 +186,9 @@ python3 speech_dispatcher/tune_voices.py \
 python3 speech_dispatcher/tune_voices.py --voices deep_male --candidates 8 --apply
 ```
 
-## 既存の注意
+`--audit-only` と `--apply` は同時に指定できません。存在しないボイス名はモデルを読み込む前にエラーになります。`--apply` は WAV を `speech_dispatcher/voices/` にコピーするだけで、`config.json` は更新しません。
+
+## 注意事項
 
 - 発話が中断された場合（`spd-say -C` やスクリーンリーダーの停止）、再生パイプは `sd_generic` によって停止され、合成待ちキュー内で既に切断されたリクエストはスキップされます。
 - 初回起動時（`warmup: true`）に Triton カーネルや CUDA Graph のコンパイルが走るため数秒〜十数秒かかりますが、2 回目以降の合成は高速です。
