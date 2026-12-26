@@ -31,6 +31,8 @@ chmod +x speech_dispatcher/install.sh
 
 利用する Python を指定したい場合は `PYTHON_BIN=/path/to/python ./speech_dispatcher/install.sh` を使ってください（存在しない場合はエラーになり、シェルから解決できる絶対パスが設定に書き込まれます）。`XDG_CONFIG_HOME` を変更している場合も、systemd ユニットにはその配置先の `config.json` が書き込まれます。
 
+既存の `voices/*.wav` は既定では上書きされません。`tune_voices.py --apply` などで更新した参照音声を配置先へ反映したい場合は `./speech_dispatcher/install.sh --update-voices` を実行してください（`config.json` は既存のまま保持されます）。
+
 ### 2. `~/.config/speech-dispatcher/speechd.conf` を編集
 
 まだファイルがない場合は `/etc/speech-dispatcher/speechd.conf` をコピーします。
@@ -54,7 +56,15 @@ LanguageDefaultModule "ja" "irodori"
 python3 speech_dispatcher/server.py --config ~/.config/irodori-tts-spd/config.json
 ```
 
-起動時にソケットパスの既存ファイルが Unix ソケットでない場合は削除せずエラーにします。別のデーモンが同じソケットで待ち受けている場合も起動を拒否し、古いソケットが残っている場合だけ削除して作り直します。
+起動時にソケットパスの既存ファイルが Unix ソケットでない場合は削除せずエラーにします。別のデーモンが同じソケットで待ち受けている場合も起動を拒否し、古いソケットが残っている場合だけ削除して作り直します。設定ファイル・ローカルチェックポイント・ボイスの参照 WAV が存在しない場合も、モデルを読み込む前にエラーにします。
+
+設定と実行ファイルの整合性だけを確認したい場合は `--check-config` を付けると、モデルを読み込まずに検証して終了します。
+
+```bash
+python3 speech_dispatcher/server.py --config ~/.config/irodori-tts-spd/config.json --check-config
+```
+
+`server.py` の主要な設定項目は `config.json` のほかにコマンドラインでも上書きできます（`--codec-repo`、`--cfg-guidance-mode`、`--cfg-scale-text` / `--cfg-scale-speaker` / `--cfg-scale-voice` / `--cfg-scale-style`、`--pin-memory`、`--rf-cuda-graph` / `--no-rf-cuda-graph`、`--mf-cuda-graph` / `--no-mf-cuda-graph`、`--trim-tail` / `--no-trim-tail`、`--warmup-text` など。`--help` に全一覧があります）。
 
 疎通確認:
 
@@ -132,7 +142,7 @@ python3 speech_dispatcher/app.py --module irodori --language ja --voice calm_fem
 python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こんにちは。"
 ```
 
-`--address` で `unix:/path/to/speechd.sock` や `inet:host:port` を指定でき、`--no-autospawn` で自動起動を止められます。画面では出力モジュール・言語・音声と、速度・声の高さ・音量（`-100..100`）を変更でき、「詳細設定」に句読点の読み上げ・スペリング・SSML モードがあります。音声一覧は選んだ言語で絞り込まれ、再接続時は直前のモジュール・言語・音声の選択を引き継ぎます。`Ctrl+Enter` で読み上げ、`Ctrl+R` で再接続、`Escape` で全停止します。接続が切れた場合はステータスにエラーを表示し、読み上げ操作を無効化します（`Ctrl+R` または「再接続・再取得」で復帰）。
+`--address` で `unix:/path/to/speechd.sock` や `inet:host:port` を指定でき、`--no-autospawn` で自動起動を止められます。`--punctuation {none,some,most,all}`、`--spelling` / `--no-spelling`、`--ssml` / `--no-ssml` で初期状態を指定できます。画面では出力モジュール・言語・音声と、速度・声の高さ・音量（`-100..100`）を変更でき、「詳細設定」に句読点の読み上げ・スペリング・SSML モードがあります。初回接続時は指定しなかった速度・声の高さ・音量・句読点を Speech Dispatcher の現在値から読み取り、「既定音声」を選ぶと `SYNTHESIS_VOICE none` でモジュール既定の声へ戻します。音声一覧は選んだ言語で絞り込まれ、再接続時は直前のモジュール・言語・音声とスライダー/句読点の選択を引き継ぎます。`Ctrl+Enter` で読み上げ、`Ctrl+R` で再接続、`Escape` で全停止します。接続が切れた場合はステータスにエラーを表示し、読み上げ操作を無効化します（`Ctrl+R` または「再接続・再取得」で復帰）。
 
 ## パラメータ対応
 
@@ -186,7 +196,7 @@ python3 speech_dispatcher/tune_voices.py \
 python3 speech_dispatcher/tune_voices.py --voices deep_male --candidates 8 --apply
 ```
 
-`--audit-only` と `--apply` は同時に指定できません。存在しないボイス名はモデルを読み込む前にエラーになります。`--apply` は WAV を `speech_dispatcher/voices/` にコピーするだけで、`config.json` は更新しません。
+`--audit-only` と `--apply` は同時に指定できません。存在しないボイス名や空の `--verify-text` はモデルを読み込む前にエラーになります。`--voices` を省略した候補探索では `config.json` のボイスのうち定義済みプリセットに一致するものだけを対象にし、カスタムボイスが混ざっていてもエラーになりません（`--audit-only` では設定済みボイスをすべて対象にします）。候補探索と検証には `config.json` の `cfg_guidance_mode`、`cfg_scale_*`、`t_schedule_mode`、`num_steps`、`rf_cuda_graph` / `mf_cuda_graph`、`trim_tail` が反映され、`--cfg-scale-text` / `--cfg-scale-speaker` / `--cfg-scale-voice` / `--cfg-scale-style` で上書きできます。`--apply` は WAV を `speech_dispatcher/voices/` にコピーするだけで、`config.json` は更新しません。
 
 ## 注意事項
 

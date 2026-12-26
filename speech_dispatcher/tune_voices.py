@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import time
@@ -513,6 +514,16 @@ def _format_metrics(m: dict[str, float]) -> str:
     )
 
 
+def _nonnegative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a number, got {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and nonnegative, got {value!r}")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Search, acoustically score, and verify Speech Dispatcher voice presets."
@@ -528,7 +539,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-seed", type=int, default=12000)
     parser.add_argument("--verify-seed", type=int, default=777)
     parser.add_argument("--verify-text", default=DEFAULT_VERIFY_TEXT)
-    parser.add_argument("--cfg-scale-voice", type=float, default=5.5)
+    for field_name in (
+        "cfg_scale_text",
+        "cfg_scale_speaker",
+        "cfg_scale_voice",
+        "cfg_scale_style",
+    ):
+        parser.add_argument(
+            f"--{field_name.replace('_', '-')}",
+            type=_nonnegative_float,
+            default=None,
+            help=f"Override config {field_name} during candidate search and verification.",
+        )
     parser.add_argument(
         "--audit-only",
         action="store_true",
@@ -543,18 +565,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def select_voice_names(args: argparse.Namespace, cfg: ServerConfig) -> list[str]:
+    """Return unique selected voice names, defaulting to applicable presets."""
+    if args.voices:
+        selected = list(dict.fromkeys(args.voices))
+    elif args.audit_only:
+        selected = list(cfg.voices.keys())
+    else:
+        spec_names = {spec.name for spec in PRESET_SPECS}
+        selected = [name for name in cfg.voices if name in spec_names]
+    if not selected:
+        raise ValueError("No voice presets selected.")
+    return selected
+
+
+def _request_runtime_kwargs(cfg: ServerConfig) -> dict[str, Any]:
+    return {
+        "t_schedule_mode": cfg.t_schedule_mode,
+        "num_steps": cfg.num_steps,
+        "cfg_guidance_mode": cfg.cfg_guidance_mode,
+        "rf_cuda_graph": cfg.rf_cuda_graph,
+        "mf_cuda_graph": cfg.mf_cuda_graph,
+        "trim_tail": cfg.trim_tail,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.candidates <= 0:
         raise ValueError(f"--candidates must be positive, got {args.candidates}")
     if args.audit_only and args.apply:
         raise ValueError("--apply cannot be combined with --audit-only.")
+    if not args.verify_text.strip():
+        raise ValueError("--verify-text must not be empty.")
 
     cfg = ServerConfig.load(args.config)
     spec_by_name = {spec.name: spec for spec in PRESET_SPECS}
-    selected = list(dict.fromkeys(args.voices if args.voices else cfg.voices.keys()))
-    if not selected:
-        raise ValueError("No voice presets selected.")
+    selected = select_voice_names(args, cfg)
     if args.audit_only:
         unknown = [name for name in selected if name not in cfg.voices]
         if unknown:
@@ -563,6 +610,14 @@ def main(argv: list[str] | None = None) -> int:
         unknown = [name for name in selected if name not in spec_by_name]
         if unknown:
             raise ValueError(f"Unknown preset spec(s): {', '.join(unknown)}")
+
+    scale_text = cfg.cfg_scale_text if args.cfg_scale_text is None else args.cfg_scale_text
+    scale_speaker = (
+        cfg.cfg_scale_speaker if args.cfg_scale_speaker is None else args.cfg_scale_speaker
+    )
+    scale_voice = cfg.cfg_scale_voice if args.cfg_scale_voice is None else args.cfg_scale_voice
+    scale_style = cfg.cfg_scale_style if args.cfg_scale_style is None else args.cfg_scale_style
+    runtime_kwargs = _request_runtime_kwargs(cfg)
 
     import numpy as np
     import soundfile as sf
@@ -622,13 +677,13 @@ def main(argv: list[str] | None = None) -> int:
                 style_caption=spec.style_caption,
                 num_candidates=args.candidates,
                 seed=base_seed,
-                t_schedule_mode=cfg.t_schedule_mode,
-                num_steps=cfg.num_steps,
-                cfg_scale_voice=args.cfg_scale_voice,
-                cfg_scale_style=5.0,
-                cfg_scale_text=cfg.cfg_scale_text,
+                cfg_scale_text=scale_text,
+                cfg_scale_speaker=scale_speaker,
+                cfg_scale_voice=scale_voice,
+                cfg_scale_style=scale_style,
                 cfg_scale_tag=5.0,
                 cfg_min_t_voice=0.5 if spec.voice_caption else 0.7,
+                **runtime_kwargs,
             )
             t0 = time.monotonic()
             res = runtime.synthesize(req, log_fn=None)
@@ -677,13 +732,12 @@ def main(argv: list[str] | None = None) -> int:
                 ref_wav=profile.ref_wav,
                 duration_scale=profile.duration_scale,
                 seed=args.verify_seed if profile.seed is None else profile.seed,
-                t_schedule_mode=cfg.t_schedule_mode,
-                num_steps=cfg.num_steps,
-                cfg_scale_speaker=cfg.cfg_scale_speaker,
-                cfg_scale_voice=cfg.cfg_scale_voice,
-                cfg_scale_style=cfg.cfg_scale_style,
-                cfg_scale_text=cfg.cfg_scale_text,
+                cfg_scale_text=scale_text,
+                cfg_scale_speaker=scale_speaker,
+                cfg_scale_voice=scale_voice,
+                cfg_scale_style=scale_style,
                 cfg_scale_tag=5.5,
+                **runtime_kwargs,
             )
         else:
             spec = spec_by_name[name]
@@ -694,12 +748,12 @@ def main(argv: list[str] | None = None) -> int:
                 style_caption=spec.style_caption,
                 duration_scale=spec.duration_scale,
                 seed=args.verify_seed,
-                t_schedule_mode=cfg.t_schedule_mode,
-                num_steps=cfg.num_steps,
-                cfg_scale_speaker=cfg.cfg_scale_speaker,
-                cfg_scale_style=cfg.cfg_scale_style,
-                cfg_scale_text=cfg.cfg_scale_text,
+                cfg_scale_text=scale_text,
+                cfg_scale_speaker=scale_speaker,
+                cfg_scale_voice=scale_voice,
+                cfg_scale_style=scale_style,
                 cfg_scale_tag=5.5,
+                **runtime_kwargs,
             )
 
         vres = runtime.synthesize(vreq, log_fn=None)

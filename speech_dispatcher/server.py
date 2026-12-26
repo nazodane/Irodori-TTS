@@ -119,6 +119,20 @@ def _request_float(req: dict[str, Any], key: str, default: float) -> float:
     return result
 
 
+def validate_runtime_files(config: ServerConfig) -> None:
+    """Fail before loading the model if configured checkpoint or reference WAVs are missing."""
+    if config.checkpoint is not None:
+        ckpt_file = Path(config.checkpoint).expanduser().resolve()
+        if not ckpt_file.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {ckpt_file}")
+    for name, profile in config.voices.items():
+        if profile.ref_wav is None:
+            continue
+        ref_path = Path(profile.ref_wav).expanduser()
+        if not ref_path.is_file():
+            raise FileNotFoundError(f"Reference WAV for voice {name!r} not found: {ref_path}")
+
+
 def _prepare_socket_path(sock_path: Path) -> None:
     """Create the socket parent and remove a stale socket without deleting real files."""
     sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,11 +168,9 @@ class SynthesisEngine:
         self.config = config
         self._lock = threading.Lock()
 
+        validate_runtime_files(config)
         if config.checkpoint is not None:
-            ckpt_file = Path(config.checkpoint).expanduser().resolve()
-            if not ckpt_file.is_file():
-                raise FileNotFoundError(f"Checkpoint file not found: {ckpt_file}")
-            ckpt_path = str(ckpt_file)
+            ckpt_path = str(Path(config.checkpoint).expanduser().resolve())
         else:
             assert config.hf_checkpoint is not None
             print(f"[irodori-spd] Resolving checkpoint: {config.hf_checkpoint}", flush=True)
@@ -349,6 +361,16 @@ class _UnixServer(socketserver.ThreadingUnixStreamServer):
         super().__init__(socket_path, handler_class)
 
 
+def _nonnegative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a number, got {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and nonnegative, got {value!r}")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Persistent Irodori-TTS daemon for Speech Dispatcher."
@@ -365,8 +387,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=default_socket_path(),
         help="Unix domain socket path to listen on.",
     )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate the effective config and runtime files, then exit without loading the model.",
+    )
     parser.add_argument("--hf-checkpoint", default=None, help="Override HF checkpoint repo ID.")
     parser.add_argument("--checkpoint", default=None, help="Override local checkpoint path.")
+    parser.add_argument("--codec-repo", default=None, help="Override DACVAE codec repo ID.")
     parser.add_argument("--model-device", default=None, help="Override model device.")
     parser.add_argument("--codec-device", default=None, help="Override codec device.")
     parser.add_argument("--model-precision", default=None, help="Override model precision.")
@@ -378,6 +406,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep idle CUDA weights in system RAM between syntheses.",
     )
     parser.add_argument(
+        "--pin-memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override pinned-memory use.",
+    )
+    parser.add_argument(
         "--t-schedule-mode",
         choices=("linear", "nonuniform", "sway"),
         default=None,
@@ -385,11 +419,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--num-steps", type=int, default=None, help="Override sampling step count.")
     parser.add_argument(
+        "--cfg-guidance-mode",
+        choices=("independent", "alternating"),
+        default=None,
+        help="Override CFG guidance mode.",
+    )
+    for field_name in (
+        "cfg_scale_text",
+        "cfg_scale_speaker",
+        "cfg_scale_voice",
+        "cfg_scale_style",
+    ):
+        parser.add_argument(
+            f"--{field_name.replace('_', '-')}",
+            type=_nonnegative_float,
+            default=None,
+            help=f"Override {field_name}.",
+        )
+    parser.add_argument(
+        "--rf-cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override RF CUDA Graph use.",
+    )
+    parser.add_argument(
+        "--mf-cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override MeanFlow CUDA Graph use.",
+    )
+    parser.add_argument(
+        "--trim-tail",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override tail trimming of decoded audio.",
+    )
+    parser.add_argument(
         "--warmup",
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Run a short warmup synthesis on startup.",
     )
+    parser.add_argument("--warmup-text", default=None, help="Override warmup synthesis text.")
     return parser
 
 
@@ -417,14 +488,25 @@ def _load_config_with_overrides(args: argparse.Namespace) -> ServerConfig:
         raw["checkpoint"] = None
 
     for field_name in (
+        "codec_repo",
         "model_device",
         "codec_device",
         "model_precision",
         "codec_precision",
         "low_vram",
+        "pin_memory",
         "t_schedule_mode",
         "num_steps",
+        "cfg_guidance_mode",
+        "cfg_scale_text",
+        "cfg_scale_speaker",
+        "cfg_scale_voice",
+        "cfg_scale_style",
+        "rf_cuda_graph",
+        "mf_cuda_graph",
+        "trim_tail",
         "warmup",
+        "warmup_text",
     ):
         value = getattr(args, field_name)
         if value is not None:
@@ -433,12 +515,25 @@ def _load_config_with_overrides(args: argparse.Namespace) -> ServerConfig:
     return ServerConfig.from_dict(raw, base_dir=base_dir)
 
 
+def _print_config_summary(config: ServerConfig, socket_path: Path) -> None:
+    checkpoint = config.checkpoint or config.hf_checkpoint
+    print("[irodori-spd] Configuration OK", flush=True)
+    print(f"[irodori-spd] Checkpoint: {checkpoint}", flush=True)
+    print(f"[irodori-spd] Socket: {socket_path}", flush=True)
+    print(f"[irodori-spd] Voices: {', '.join(config.voices.keys())}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = _load_config_with_overrides(args)
-
     sock_path = Path(args.socket).expanduser()
+
+    if args.check_config:
+        validate_runtime_files(config)
+        _print_config_summary(config, sock_path)
+        return 0
+
     _prepare_socket_path(sock_path)
 
     engine = SynthesisEngine(config)

@@ -17,19 +17,28 @@ IRODORI_SPD_DIR="${XDG_CONFIG_HOME}/irodori-tts-spd"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME}/systemd/user"
 
 INSTALL_SYSTEMD=0
+UPDATE_VOICES=0
 for arg in "$@"; do
   case "$arg" in
     --systemd)
       INSTALL_SYSTEMD=1
       ;;
+    --update-voices)
+      UPDATE_VOICES=1
+      ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--systemd]
+Usage: $(basename "$0") [--systemd] [--update-voices]
 
 Install the Irodori-TTS Speech Dispatcher generic module configuration:
   - ${SPD_MODULES_DIR}/irodori-generic.conf
   - ${IRODORI_SPD_DIR}/config.json (created only if missing)
+  - ${IRODORI_SPD_DIR}/voices/*.wav (copied only if missing)
   - With --systemd: ${SYSTEMD_USER_DIR}/irodori-tts-spd.service
+
+Options:
+  --systemd         Also write the systemd --user service unit.
+  --update-voices   Overwrite existing reference WAVs in the config directory.
 
 Override the Python interpreter with PYTHON_BIN=/path/to/python.
 EOF
@@ -71,12 +80,16 @@ if [[ -d "${SCRIPT_DIR}/voices" ]]; then
   for wav in "${SCRIPT_DIR}/voices/"*.wav; do
     [[ -e "$wav" ]] || continue
     dest="${IRODORI_SPD_DIR}/voices/$(basename "$wav")"
-    if [[ ! -f "$dest" ]]; then
+    if [[ "$UPDATE_VOICES" -eq 1 || ! -f "$dest" ]]; then
       cp "$wav" "$dest"
       copied_voices=$((copied_voices + 1))
     fi
   done
-  echo "Copied ${copied_voices} reference WAV(s) to ${IRODORI_SPD_DIR}/voices"
+  if [[ "$UPDATE_VOICES" -eq 1 ]]; then
+    echo "Updated ${copied_voices} reference WAV(s) in ${IRODORI_SPD_DIR}/voices"
+  else
+    echo "Copied ${copied_voices} missing reference WAV(s) to ${IRODORI_SPD_DIR}/voices"
+  fi
 fi
 
 if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then

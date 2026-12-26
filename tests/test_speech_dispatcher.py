@@ -222,6 +222,133 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.main(["--voices", "missing"])
         with self.assertRaisesRegex(ValueError, "positive"):
             tune_voices.main(["--candidates", "0"])
+        with self.assertRaisesRegex(ValueError, "--verify-text"):
+            tune_voices.main(["--verify-text", "   "])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            tune_voices.main(["--cfg-scale-text", "nan"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            tune_voices.main(["--cfg-scale-voice", "-1"])
+
+    def test_tune_voices_select_voice_names(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        cfg = ServerConfig.from_dict({"voices": {"default": {}, "custom": {}}})
+        parser = tune_voices.build_parser()
+        self.assertEqual(tune_voices.select_voice_names(parser.parse_args([]), cfg), ["default"])
+        self.assertEqual(
+            tune_voices.select_voice_names(parser.parse_args(["--audit-only"]), cfg),
+            ["default", "custom"],
+        )
+        self.assertEqual(
+            tune_voices.select_voice_names(
+                parser.parse_args(["--voices", "default", "default"]), cfg
+            ),
+            ["default"],
+        )
+        empty_cfg = ServerConfig.from_dict({"voices": {"custom": {}}})
+        with self.assertRaisesRegex(ValueError, "No voice presets selected"):
+            tune_voices.select_voice_names(parser.parse_args([]), empty_cfg)
+
+    def test_tune_voices_runtime_kwargs_reflect_config(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        cfg = ServerConfig.from_dict(
+            {
+                "t_schedule_mode": "sway",
+                "num_steps": 12,
+                "cfg_guidance_mode": "alternating",
+                "rf_cuda_graph": False,
+                "mf_cuda_graph": False,
+                "trim_tail": False,
+            }
+        )
+        self.assertEqual(
+            tune_voices._request_runtime_kwargs(cfg),
+            {
+                "t_schedule_mode": "sway",
+                "num_steps": 12,
+                "cfg_guidance_mode": "alternating",
+                "rf_cuda_graph": False,
+                "mf_cuda_graph": False,
+                "trim_tail": False,
+            },
+        )
+
+    def test_server_cli_overrides_and_check_config(self) -> None:
+        from speech_dispatcher import server as spd_server
+
+        parser = spd_server.build_parser()
+        args = parser.parse_args(
+            [
+                "--config",
+                str(REPO_ROOT / "speech_dispatcher" / "config.example.json"),
+                "--codec-repo",
+                "custom/codec",
+                "--cfg-guidance-mode",
+                "alternating",
+                "--cfg-scale-text",
+                "1.5",
+                "--cfg-scale-speaker",
+                "0",
+                "--cfg-scale-voice",
+                "2.5",
+                "--cfg-scale-style",
+                "3.5",
+                "--no-pin-memory",
+                "--no-rf-cuda-graph",
+                "--no-mf-cuda-graph",
+                "--no-trim-tail",
+                "--warmup-text",
+                "",
+            ]
+        )
+        cfg = spd_server._load_config_with_overrides(args)
+        self.assertEqual(cfg.codec_repo, "custom/codec")
+        self.assertEqual(cfg.cfg_guidance_mode, "alternating")
+        self.assertEqual(
+            (cfg.cfg_scale_text, cfg.cfg_scale_speaker, cfg.cfg_scale_voice, cfg.cfg_scale_style),
+            (1.5, 0.0, 2.5, 3.5),
+        )
+        self.assertFalse(cfg.pin_memory)
+        self.assertFalse(cfg.rf_cuda_graph)
+        self.assertFalse(cfg.mf_cuda_graph)
+        self.assertFalse(cfg.trim_tail)
+        self.assertEqual(cfg.warmup_text, "")
+        for bad_args in (
+            ["--cfg-scale-text", "-1"],
+            ["--cfg-scale-voice", "nan"],
+            ["--cfg-guidance-mode", "bogus"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    parser.parse_args(bad_args)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = spd_server.main(
+                [
+                    "--config",
+                    str(REPO_ROOT / "speech_dispatcher" / "config.example.json"),
+                    "--check-config",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("Configuration OK", out.getvalue())
+        self.assertIn("Voices:", out.getvalue())
+
+    def test_server_validate_runtime_files_rejects_missing_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServerConfig.from_dict(
+                {"hf_checkpoint": "org/model", "voices": {"default": {"ref_wav": "missing.wav"}}},
+                base_dir=Path(tmp),
+            )
+            with self.assertRaisesRegex(FileNotFoundError, "Reference WAV for voice 'default'"):
+                server.validate_runtime_files(cfg)
+            cfg_missing_ckpt = ServerConfig.from_dict(
+                {"checkpoint": str(Path(tmp) / "missing.pt"), "voices": {"default": {}}}
+            )
+            with self.assertRaisesRegex(FileNotFoundError, "Checkpoint file not found"):
+                server.validate_runtime_files(cfg_missing_ckpt)
 
     def test_generic_conf_voices_match_example_config(self) -> None:
         import re
@@ -300,6 +427,13 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertEqual(reader_app.clamp_ssip_value(-150), -100)
         self.assertEqual(reader_app.clamp_ssip_value(0), 0)
         self.assertEqual(reader_app.clamp_ssip_value(150), 100)
+        self.assertEqual(reader_app.parse_ssip_int(" 42 ", 0), 42)
+        self.assertEqual(reader_app.parse_ssip_int(150, 0), 100)
+        self.assertEqual(reader_app.parse_ssip_int("bad", 7), 7)
+        self.assertEqual(reader_app.parse_ssip_int(None, 7), 7)
+        self.assertEqual(reader_app.punctuation_index("all"), 1)
+        self.assertEqual(reader_app.punctuation_index("none"), 4)
+        self.assertEqual(reader_app.punctuation_index("unknown"), 0)
 
     def test_reader_cli_parser_defaults_and_ranges(self) -> None:
         from speech_dispatcher import app as reader_app
@@ -334,10 +468,24 @@ class ReaderAppHelperTests(unittest.TestCase):
         )
         self.assertEqual((parsed.rate, parsed.pitch, parsed.volume), (-25, 10, 80))
         self.assertFalse(parsed.autospawn)
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            parser.parse_args(["--volume", "101"])
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            parser.parse_args(["--rate", "fast"])
+        self.assertIsNone(parsed.punctuation)
+        self.assertIsNone(parsed.spelling)
+        self.assertIsNone(parsed.ssml)
+        parsed = parser.parse_args(["--punctuation", "some", "--spelling", "--ssml"])
+        self.assertEqual(parsed.punctuation, "some")
+        self.assertTrue(parsed.spelling)
+        self.assertTrue(parsed.ssml)
+        parsed = parser.parse_args(["--no-spelling", "--no-ssml"])
+        self.assertFalse(parsed.spelling)
+        self.assertFalse(parsed.ssml)
+        for bad_args in (
+            ["--volume", "101"],
+            ["--rate", "fast"],
+            ["--punctuation", "bogus"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    parser.parse_args(bad_args)
 
 
 class _FakeEngine:
@@ -632,6 +780,42 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
         self.assertEqual(cfg_json.read_text(encoding="utf-8"), sentinel)
         self.assertTrue(shutil.which("python3") is not None)
+
+    def test_install_script_update_voices_overwrites_existing(self) -> None:
+        xdg_dir = Path(self.tmp.name) / "xdg-update"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(xdg_dir)
+        env["PYTHON_BIN"] = sys.executable
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        dest = xdg_dir / "irodori-tts-spd" / "voices" / "default.wav"
+        source = REPO_ROOT / "speech_dispatcher" / "voices" / "default.wav"
+        self.assertTrue(dest.exists())
+        dest.write_bytes(b"stale voice")
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(dest.read_bytes(), b"stale voice")
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh"), "--update-voices"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(dest.read_bytes(), source.read_bytes())
 
     def test_install_script_rejects_missing_python(self) -> None:
         xdg_dir = Path(self.tmp.name) / "xdg-invalid"

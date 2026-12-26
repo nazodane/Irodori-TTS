@@ -139,6 +139,28 @@ def clamp_ssip_value(value: int) -> int:
     return max(MIN_SSIP_VALUE, min(MAX_SSIP_VALUE, int(value)))
 
 
+def parse_ssip_int(value: Any, default: int) -> int:
+    """Parse a value from a Speech Dispatcher GET command and clamp its range."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return clamp_ssip_value(parsed)
+
+
+def punctuation_index(value: Any) -> int:
+    """Map an SSIP punctuation mode to its index in ``PUNCTUATION_CHOICES``."""
+    if value is None:
+        return 0
+    normalized = str(value).strip().lower()
+    for index, (_label, code) in enumerate(PUNCTUATION_CHOICES):
+        if code is not None and code == normalized:
+            return index
+    return 0
+
+
 def _ssip_range(value: str) -> int:
     try:
         parsed = int(value)
@@ -163,6 +185,13 @@ class ReaderWindow(_WindowBase):
         self.preferred_module = getattr(options, "module", None)
         self.preferred_language = getattr(options, "language", None)
         self._pending_voice = getattr(options, "voice", None)
+        self._cli_rate = getattr(options, "rate", None)
+        self._cli_pitch = getattr(options, "pitch", None)
+        self._cli_volume = getattr(options, "volume", None)
+        self._cli_punctuation = getattr(options, "punctuation", None)
+        self._cli_spelling = getattr(options, "spelling", None)
+        self._cli_ssml = getattr(options, "ssml", None)
+        self._settings_synced = False
 
         self.client: Any = None
         self.modules: list[str] = []
@@ -214,17 +243,14 @@ class ReaderWindow(_WindowBase):
         )
         self.voice_dropdown = self._add_dropdown_row(2, "音声", ["既定音声"])
 
-        rate = getattr(options, "rate", None)
-        pitch = getattr(options, "pitch", None)
-        volume = getattr(options, "volume", None)
         self.rate_scale, self.rate_value = self._add_scale_row(
-            3, "読み上げ速度", DEFAULT_RATE if rate is None else rate
+            3, "読み上げ速度", DEFAULT_RATE if self._cli_rate is None else self._cli_rate
         )
         self.pitch_scale, self.pitch_value = self._add_scale_row(
-            4, "声の高さ", DEFAULT_PITCH if pitch is None else pitch
+            4, "声の高さ", DEFAULT_PITCH if self._cli_pitch is None else self._cli_pitch
         )
         self.volume_scale, self.volume_value = self._add_scale_row(
-            5, "音量", DEFAULT_VOLUME if volume is None else volume
+            5, "音量", DEFAULT_VOLUME if self._cli_volume is None else self._cli_volume
         )
 
         self.advanced = Gtk.Expander(label="詳細設定")
@@ -243,11 +269,15 @@ class ReaderWindow(_WindowBase):
             [label for label, _value in PUNCTUATION_CHOICES],
             parent=punctuation_grid,
         )
-        self.punctuation_dropdown.set_selected(0)
+        self.punctuation_dropdown.set_selected(punctuation_index(self._cli_punctuation))
 
         self.spelling_check = Gtk.CheckButton(label="1文字ずつ綴って読む (spelling)")
+        if self._cli_spelling is not None:
+            self.spelling_check.set_active(bool(self._cli_spelling))
         advanced_box.append(self.spelling_check)
         self.ssml_check = Gtk.CheckButton(label="テキストを SSML として解釈する")
+        if self._cli_ssml is not None:
+            self.ssml_check.set_active(bool(self._cli_ssml))
         advanced_box.append(self.ssml_check)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -425,6 +455,56 @@ class ReaderWindow(_WindowBase):
 
     # ------------------------------------------------------------------- connection
 
+    def _read_client_setting(self, method_name: str) -> Any:
+        client = self.client
+        if client is None:
+            return None
+        getter = getattr(client, method_name, None)
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception as exc:
+            if speechd is not None and isinstance(
+                exc, getattr(speechd, "SSIPCommunicationError", ())
+            ):
+                raise
+            return None
+
+    def _set_scale_from_client(
+        self,
+        method_name: str,
+        scale: Any,
+        label: Any,
+        default: int,
+        cli_value: int | None,
+    ) -> None:
+        if cli_value is not None:
+            return
+        value = parse_ssip_int(self._read_client_setting(method_name), default)
+        scale.set_value(value)
+        self._update_scale_label(scale, label)
+
+    def _sync_initial_client_settings(self) -> None:
+        """Read initial rate/pitch/volume/punctuation from Speech Dispatcher once."""
+        if self._settings_synced or self.client is None:
+            return
+        self._set_scale_from_client(
+            "get_rate", self.rate_scale, self.rate_value, DEFAULT_RATE, self._cli_rate
+        )
+        self._set_scale_from_client(
+            "get_pitch", self.pitch_scale, self.pitch_value, DEFAULT_PITCH, self._cli_pitch
+        )
+        self._set_scale_from_client(
+            "get_volume", self.volume_scale, self.volume_value, DEFAULT_VOLUME, self._cli_volume
+        )
+        if self._cli_punctuation is None:
+            with self._suppress_dropdown_changes():
+                self.punctuation_dropdown.set_selected(
+                    punctuation_index(self._read_client_setting("get_punctuation"))
+                )
+        self._settings_synced = True
+
     def connect_dispatcher(self) -> None:
         # Preserve the current selections across reconnect attempts.
         if self.preferred_module is None:
@@ -482,6 +562,7 @@ class ReaderWindow(_WindowBase):
                 self.module_dropdown.set_selected(modules.index(selected_module))
                 self.client.set_output_module(selected_module)
                 self._active_module = selected_module
+                self._sync_initial_client_settings()
 
                 selected_language = self._reload_languages_and_voices(self.preferred_language)
                 self._active_language = selected_language
@@ -661,8 +742,7 @@ class ReaderWindow(_WindowBase):
             client.set_data_mode(data_mode)
 
         voice = self._selected_voice()
-        if voice is not None:
-            client.set_synthesis_voice(voice[0])
+        client.set_synthesis_voice(voice[0] if voice is not None else "none")
         return True
 
     def on_speak(self, _button: Any) -> None:
@@ -811,6 +891,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--volume", type=_ssip_range, default=None, help="Initial volume (-100..100)."
     )
     parser.add_argument("--text", default=None, help="Initial text shown in the editor.")
+    parser.add_argument(
+        "--punctuation",
+        choices=("none", "some", "most", "all"),
+        default=None,
+        help="Initial punctuation mode (default: use Speech Dispatcher's current value).",
+    )
+    parser.add_argument(
+        "--spelling",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Start with spelling mode enabled.",
+    )
+    parser.add_argument(
+        "--ssml",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Start with SSML mode enabled.",
+    )
     return parser
 
 
