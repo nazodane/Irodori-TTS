@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import shutil
@@ -189,6 +190,91 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertAlmostEqual(samples[1], round(0.25 * 32767), delta=1)
         self.assertAlmostEqual(samples[2], round(-0.25 * 32767), delta=1)
         self.assertEqual(samples[3], 32767)
+
+
+class ReaderAppHelperTests(unittest.TestCase):
+    def test_voice_normalization_and_labels(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        self.assertEqual(
+            reader_app.normalize_voice(("calm_female", "ja", "FEMALE2")),
+            ("calm_female", "ja", "FEMALE2"),
+        )
+        self.assertEqual(
+            reader_app.normalize_voice("boy\ten\tCHILD_MALE"),
+            ("boy", "en", "CHILD_MALE"),
+        )
+        self.assertEqual(reader_app.normalize_voice(("plain", "", "")), ("plain", None, None))
+        self.assertEqual(
+            reader_app.format_voice_label(("calm_female", "ja", "FEMALE2")),
+            "calm_female (ja / FEMALE2)",
+        )
+        self.assertEqual(reader_app.format_voice_label(("plain", None, None)), "plain")
+
+    def test_dedupe_voices_keeps_discovery_order(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        voices = reader_app.dedupe_voices(
+            [
+                ("default", "ja", "FEMALE1"),
+                ("", "ja", "FEMALE1"),
+                ("default", "ja", "FEMALE1"),
+                ("news_male", "ja", "MALE1"),
+                "default\tja\tFEMALE1",
+            ]
+        )
+        self.assertEqual(
+            voices,
+            [("default", "ja", "FEMALE1"), ("news_male", "ja", "MALE1")],
+        )
+
+    def test_language_labels_and_ssip_clamping(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        self.assertEqual(reader_app.language_label("ja"), "日本語 (ja)")
+        self.assertEqual(reader_app.language_label("en"), "English (en)")
+        self.assertEqual(reader_app.language_label("xx"), "xx")
+        self.assertEqual(reader_app.clamp_ssip_value(-150), -100)
+        self.assertEqual(reader_app.clamp_ssip_value(0), 0)
+        self.assertEqual(reader_app.clamp_ssip_value(150), 100)
+
+    def test_reader_cli_parser_defaults_and_ranges(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        parser = reader_app.build_parser()
+        args = parser.parse_args([])
+        self.assertIsNone(args.address)
+        self.assertIsNone(args.autospawn)
+        self.assertEqual(args.client_name, reader_app.DEFAULT_CLIENT_NAME)
+        self.assertIsNone(args.rate)
+        self.assertIsNone(args.volume)
+        parsed = parser.parse_args(
+            [
+                "--module",
+                "irodori",
+                "--language",
+                "ja",
+                "--voice",
+                "calm_female",
+                "--rate",
+                "-25",
+                "--pitch",
+                "10",
+                "--volume",
+                "80",
+                "--no-autospawn",
+            ]
+        )
+        self.assertEqual(
+            (parsed.module, parsed.language, parsed.voice),
+            ("irodori", "ja", "calm_female"),
+        )
+        self.assertEqual((parsed.rate, parsed.pitch, parsed.volume), (-25, 10, 80))
+        self.assertFalse(parsed.autospawn)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parser.parse_args(["--volume", "101"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parser.parse_args(["--rate", "fast"])
 
 
 class _FakeEngine:

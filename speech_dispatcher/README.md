@@ -6,6 +6,7 @@ Speech Dispatcher (`sd_generic`) から Irodori-TTS v5 を使うための常駐�
 
 - `server.py`: モデルをメモリ（GPU/CPU）に常駐させ、Unix ドメインソケットで合成要求を受けるデーモン。Speech Dispatcher のデフォルト `Timeout 5` で出力モジュールが終了してもモデルを再ロードしません。
 - `client.py`: 標準ライブラリのみの軽量クライアント（PyTorch を import しないため高速起動）。`sd_generic` から呼ばれて WAV を標準出力へ流し、`$PLAY_COMMAND` に渡します。
+- `app.py`: GTK4 の Speech Dispatcher リーダー。出力モジュール・言語・音声・速度・声の高さ・音量・句読点・スペリング・SSML を操作でき、一時停止・再開・現在の発話の停止・キュー全取消とサーバーの発話イベント表示に対応します。
 - `config.py`: 設定読み込み・バリデーション・話速/音量マッピング。
 - `irodori-generic.conf`: `sd_generic` 用テンプレート。
 - `config.example.json`: サーバー設定とボイスプロファイルの例。
@@ -115,6 +116,21 @@ cp speech_dispatcher/config.example.json ~/.config/irodori-tts-spd/config.json
 mkdir -p ~/.config/irodori-tts-spd/voices
 cp speech_dispatcher/voices/*.wav ~/.config/irodori-tts-spd/voices/
 ```
+
+## GTK4 リーダー（`app.py`）
+
+`python3-speechd` と GTK4 が入っている環境で起動します。
+
+```bash
+# 既定の Speech Dispatcher に接続（モジュールや音声は最初に選ぶ）
+python3 speech_dispatcher/app.py
+
+# Irodori-TTS モジュールとプリセット音声を最初から指定
+python3 speech_dispatcher/app.py --module irodori --language ja --voice calm_female
+python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こんにちは。"
+```
+
+`--address` で `unix:/path/to/speechd.sock` や `inet:host:port` を指定でき、`--no-autospawn` で自動起動を止められます。画面では出力モジュール・言語・音声と、速度・声の高さ・音量（`-100..100`）を変更でき、「詳細設定」に句読点の読み上げ・スペリング・SSML モードがあります。`Ctrl+Enter` で読み上げ、`Ctrl+R` で再接続、`Escape` で全停止します。
 
 ## パラメータ対応
 
