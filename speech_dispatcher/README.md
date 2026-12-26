@@ -6,13 +6,13 @@ Speech Dispatcher (`sd_generic`) から Irodori-TTS v5 を使うための常駐�
 
 - `server.py`: モデルをメモリ（GPU/CPU）に常駐させ、Unix ドメインソケットで合成要求を受けるデーモン。Speech Dispatcher のデフォルト `Timeout 5` で出力モジュールが終了してもモデルを再ロードしません。
 - `client.py`: 標準ライブラリのみの軽量クライアント（PyTorch を import しないため高速起動）。`sd_generic` から呼ばれて WAV を標準出力へ流し、`$PLAY_COMMAND` に渡します。
-- `app.py`: GTK4 の Speech Dispatcher リーダー。出力モジュール・言語・音声・速度・声の高さ・音量・句読点・スペリング・SSML を操作でき、一時停止・再開・現在の発話の停止・キュー全取消とサーバーの発話イベント表示に対応します。
+- `app.py`: GTK4 の Speech Dispatcher リーダー。出力モジュール・言語・音声・速度・声の高さ・音量・句読点・スペリング・SSML を操作でき、一時停止・再開・現在の発話の停止・キュー全取消とサーバーの発話イベント表示に対応します。終了時に設定を保存し、次回起動時に復元します。
 - `config.py`: 設定読み込み・バリデーション・話速/音量マッピング。
 - `irodori-generic.conf`: `sd_generic` 用テンプレート。
 - `config.example.json`: サーバー設定とボイスプロファイルの例。
 - `irodori-tts-spd.service`: `systemd --user` 用ユニットファイル。
-- `install.sh`: `~/.config/speech-dispatcher/modules/` と `~/.config/irodori-tts-spd/` に設定を配置するスクリプト。
-- `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。
+- `install.sh`: `~/.config/speech-dispatcher/modules/` と `~/.config/irodori-tts-spd/` に設定を配置するスクリプト（`--uninstall` / `--purge` で削除も可能）。
+- `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。`--list-presets` で利用可能なプリセットを一覧表示できます。
 
 ## セットアップ
 
@@ -32,6 +32,13 @@ chmod +x speech_dispatcher/install.sh
 利用する Python を指定したい場合は `PYTHON_BIN=/path/to/python ./speech_dispatcher/install.sh` を使ってください（存在しない場合はエラーになり、シェルから解決できる絶対パスが設定に書き込まれます）。`XDG_CONFIG_HOME` を変更している場合も、systemd ユニットにはその配置先の `config.json` が書き込まれます。
 
 既存の `voices/*.wav` は既定では上書きされません。`tune_voices.py --apply` などで更新した参照音声を配置先へ反映したい場合は `./speech_dispatcher/install.sh --update-voices` を実行してください（`config.json` は既存のまま保持されます）。
+
+導入したモジュール設定と systemd ユニットを削除する場合は `--uninstall` を実行します。`config.json`・参照 WAV・リーダーの保存設定は既定で保持され、`--purge` を併用すると `~/.config/irodori-tts-spd/` ごと削除します（`speechd.conf` の追記は手動で削除してください）。
+
+```bash
+./speech_dispatcher/install.sh --uninstall
+./speech_dispatcher/install.sh --uninstall --purge
+```
 
 ### 2. `~/.config/speech-dispatcher/speechd.conf` を編集
 
@@ -71,6 +78,7 @@ python3 speech_dispatcher/server.py --config ~/.config/irodori-tts-spd/config.js
 ```bash
 python3 speech_dispatcher/client.py --ping
 python3 speech_dispatcher/client.py --list-voices
+python3 speech_dispatcher/client.py --info   # デバイス・精度・ボイス設定などを JSON 表示
 ```
 
 `systemd --user` を使う場合:
@@ -144,6 +152,8 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 
 `--address` で `unix:/path/to/speechd.sock` や `inet:host:port` を指定でき、`--no-autospawn` で自動起動を止められます。`--punctuation {none,some,most,all}`、`--spelling` / `--no-spelling`、`--ssml` / `--no-ssml` で初期状態を指定できます。画面では出力モジュール・言語・音声と、速度・声の高さ・音量（`-100..100`）を変更でき、「詳細設定」に句読点の読み上げ・スペリング・SSML モードがあります。初回接続時は指定しなかった速度・声の高さ・音量・句読点を Speech Dispatcher の現在値から読み取り、「既定音声」を選ぶと `SYNTHESIS_VOICE none` でモジュール既定の声へ戻します。音声一覧は選んだ言語で絞り込まれ、再接続時は直前のモジュール・言語・音声とスライダー/句読点の選択を引き継ぎます。`Ctrl+Enter` で読み上げ、`Ctrl+R` で再接続、`Escape` で全停止します。接続が切れた場合はステータスにエラーを表示し、読み上げ操作を無効化します（`Ctrl+R` または「再接続・再取得」で復帰）。
 
+終了時の設定（モジュール・言語・音声・速度・高さ・音量・句読点・スペリング・SSML）は `~/.config/irodori-tts-spd/reader-state.json` に保存され、次回起動時に読み込まれます。CLI で明示した値は保存値より優先され、保存値がない項目だけ Speech Dispatcher の現在値を使います。保存先は `--state-file PATH` で変更でき、`--no-state` で読み書きを無効にできます。環境変数 `IRODORI_SPD_READER_STATE` でも保存先を指定できます。保存ファイルが壊れている場合はエラーを表示しつつ、Speech Dispatcher の現在値で起動します。
+
 ## パラメータ対応
 
 | Speech Dispatcher | 範囲（既定値） | Irodori-TTS での挙動 |
@@ -177,13 +187,16 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 - `rf_cuda_graph` / `mf_cuda_graph` / `trim_tail`: 推論の高速化・後処理設定。
 - `warmup` / `warmup_text`: 起動時のウォームアップ合成。
 
-ソケットパスを変更したい場合は環境変数 `IRODORI_SPD_SOCKET`、設定ファイルパスを変更したい場合は `IRODORI_SPD_CONFIG` を指定してください。
+ソケットパスを変更したい場合は環境変数 `IRODORI_SPD_SOCKET`、設定ファイルパスを変更したい場合は `IRODORI_SPD_CONFIG`、GTK4 リーダーの保存設定パスを変更したい場合は `IRODORI_SPD_READER_STATE` を指定してください。
 
 ## 声の調整・再選定（`tune_voices.py`）
 
 `librosa` / `matplotlib` / `numpy` / `soundfile` が入っている環境で、プリセットの音響チェックや候補の再探索ができます（GPU VRAM が必要なため、必要に応じて `server.py` を一時停止して実行してください）。
 
 ```bash
+# 利用可能なプリセット名と説明を表示（モデル不要）
+python3 speech_dispatcher/tune_voices.py --list-presets
+
 # 現在のプリセットを別文章で検証してスペクトログラムを保存
 python3 speech_dispatcher/tune_voices.py --audit-only --output-dir outputs/voice_audit
 
@@ -196,7 +209,7 @@ python3 speech_dispatcher/tune_voices.py \
 python3 speech_dispatcher/tune_voices.py --voices deep_male --candidates 8 --apply
 ```
 
-`--audit-only` と `--apply` は同時に指定できません。存在しないボイス名や空の `--verify-text` はモデルを読み込む前にエラーになります。`--voices` を省略した候補探索では `config.json` のボイスのうち定義済みプリセットに一致するものだけを対象にし、カスタムボイスが混ざっていてもエラーになりません（`--audit-only` では設定済みボイスをすべて対象にします）。候補探索と検証には `config.json` の `cfg_guidance_mode`、`cfg_scale_*`、`t_schedule_mode`、`num_steps`、`rf_cuda_graph` / `mf_cuda_graph`、`trim_tail` が反映され、`--cfg-scale-text` / `--cfg-scale-speaker` / `--cfg-scale-voice` / `--cfg-scale-style` で上書きできます。`--apply` は WAV を `speech_dispatcher/voices/` にコピーするだけで、`config.json` は更新しません。
+`--audit-only` と `--apply` は同時に指定できません。`--list-presets` は `--audit-only` / `--apply` / `--voices` と併用できません。存在しないボイス名や空の `--verify-text` はモデルを読み込む前にエラーになります。`--voices` を省略した候補探索では `config.json` のボイスのうち定義済みプリセットに一致するものだけを対象にし、カスタムボイスが混ざっていてもエラーになりません（`--audit-only` では設定済みボイスをすべて対象にします）。候補探索と検証には `config.json` の `cfg_guidance_mode`、`cfg_scale_*`、`t_schedule_mode`、`num_steps`、`rf_cuda_graph` / `mf_cuda_graph`、`trim_tail` が反映され、`--cfg-scale-text` / `--cfg-scale-speaker` / `--cfg-scale-voice` / `--cfg-scale-style` で上書きできます。`--apply` は WAV を `speech_dispatcher/voices/` にコピーするだけで、`config.json` は更新しません。
 
 ## 注意事項
 

@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
+import os
 import sys
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import Any
 
 try:
@@ -42,6 +45,20 @@ DEFAULT_RATE = 0
 DEFAULT_PITCH = 0
 DEFAULT_VOLUME = 100
 DEFAULT_LANGUAGES = ("ja", "en")
+READER_STATE_FILENAME = "reader-state.json"
+READER_STATE_KEYS = frozenset(
+    {
+        "module",
+        "language",
+        "voice",
+        "rate",
+        "pitch",
+        "volume",
+        "punctuation",
+        "spelling",
+        "ssml",
+    }
+)
 
 LANGUAGE_NAMES = {
     "ja": "日本語",
@@ -161,6 +178,89 @@ def punctuation_index(value: Any) -> int:
     return 0
 
 
+def default_reader_state_path() -> Path:
+    """Return the default JSON file used to remember reader settings."""
+    override = os.environ.get("IRODORI_SPD_READER_STATE")
+    if override:
+        return Path(override).expanduser()
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg_config) if xdg_config else Path.home() / ".config"
+    return base / "irodori-tts-spd" / READER_STATE_FILENAME
+
+
+def validate_reader_state(data: Any, *, source: str = "reader state") -> dict[str, Any]:
+    """Validate reader settings loaded from JSON, rejecting unknown or mistyped keys."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{source} must be a JSON object, got {type(data).__name__}")
+    unknown = sorted(set(data) - READER_STATE_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown key(s) in {source}: {', '.join(unknown)}")
+
+    result: dict[str, Any] = {}
+    for key in ("module", "language", "voice"):
+        value = data.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{source}.{key} must be a non-empty string or null")
+        result[key] = value
+    for key in ("rate", "pitch", "volume"):
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{source}.{key} must be an integer, got {type(value).__name__}")
+        if not MIN_SSIP_VALUE <= value <= MAX_SSIP_VALUE:
+            raise ValueError(
+                f"{source}.{key} must be between {MIN_SSIP_VALUE} and {MAX_SSIP_VALUE}, got {value}"
+            )
+        result[key] = value
+    if data.get("punctuation") is not None:
+        punctuation = data["punctuation"]
+        valid_modes = {code for _label, code in PUNCTUATION_CHOICES if code is not None}
+        if not isinstance(punctuation, str) or punctuation not in valid_modes:
+            raise ValueError(
+                f"{source}.punctuation must be one of {sorted(valid_modes)} or null, "
+                f"got {punctuation!r}"
+            )
+        result["punctuation"] = punctuation
+    for key in ("spelling", "ssml"):
+        if key not in data:
+            continue
+        value = data[key]
+        if not isinstance(value, bool):
+            raise ValueError(f"{source}.{key} must be a boolean, got {type(value).__name__}")
+        result[key] = value
+    return result
+
+
+def load_reader_state(path: Path | str) -> dict[str, Any]:
+    """Load and validate saved reader settings; a missing file means no saved settings."""
+    state_path = Path(path).expanduser()
+    if not state_path.exists():
+        return {}
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid reader state file {state_path}: {exc}") from exc
+    return validate_reader_state(raw, source=str(state_path))
+
+
+def save_reader_state(path: Path | str, state: dict[str, Any]) -> None:
+    """Validate and atomically write reader settings as UTF-8 JSON."""
+    state_path = Path(path).expanduser()
+    validated = validate_reader_state(state, source="reader state")
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_name(f".{state_path.name}.{os.getpid()}.tmp")
+    payload = json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(state_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
 def _ssip_range(value: str) -> int:
     try:
         parsed = int(value)
@@ -182,9 +282,32 @@ class ReaderWindow(_WindowBase):
         self.client_name = getattr(options, "client_name", None) or DEFAULT_CLIENT_NAME
         self.address = getattr(options, "address", None)
         self.autospawn = getattr(options, "autospawn", None)
-        self.preferred_module = getattr(options, "module", None)
-        self.preferred_language = getattr(options, "language", None)
-        self._pending_voice = getattr(options, "voice", None)
+        self._state_path: Path | None = None
+        self._saved_state: dict[str, Any] = {}
+        self._state_warning: str | None = None
+        if not bool(getattr(options, "no_state", False)):
+            state_file = getattr(options, "state_file", None)
+            self._state_path = (
+                Path(state_file).expanduser()
+                if state_file is not None
+                else default_reader_state_path()
+            )
+            try:
+                self._saved_state = load_reader_state(self._state_path)
+            except Exception as exc:
+                self._state_warning = f"保存設定の読み込みに失敗しました: {exc}"
+                print(f"speech_dispatcher/app.py: {self._state_warning}", file=sys.stderr)
+
+        cli_module = getattr(options, "module", None)
+        cli_language = getattr(options, "language", None)
+        cli_voice = getattr(options, "voice", None)
+        self.preferred_module = (
+            self._saved_state.get("module") if cli_module is None else cli_module
+        )
+        self.preferred_language = (
+            self._saved_state.get("language") if cli_language is None else cli_language
+        )
+        self._pending_voice = self._saved_state.get("voice") if cli_voice is None else cli_voice
         self._cli_rate = getattr(options, "rate", None)
         self._cli_pitch = getattr(options, "pitch", None)
         self._cli_volume = getattr(options, "volume", None)
@@ -244,13 +367,19 @@ class ReaderWindow(_WindowBase):
         self.voice_dropdown = self._add_dropdown_row(2, "音声", ["既定音声"])
 
         self.rate_scale, self.rate_value = self._add_scale_row(
-            3, "読み上げ速度", DEFAULT_RATE if self._cli_rate is None else self._cli_rate
+            3,
+            "読み上げ速度",
+            self._initial_scale_value("rate", self._cli_rate, DEFAULT_RATE),
         )
         self.pitch_scale, self.pitch_value = self._add_scale_row(
-            4, "声の高さ", DEFAULT_PITCH if self._cli_pitch is None else self._cli_pitch
+            4,
+            "声の高さ",
+            self._initial_scale_value("pitch", self._cli_pitch, DEFAULT_PITCH),
         )
         self.volume_scale, self.volume_value = self._add_scale_row(
-            5, "音量", DEFAULT_VOLUME if self._cli_volume is None else self._cli_volume
+            5,
+            "音量",
+            self._initial_scale_value("volume", self._cli_volume, DEFAULT_VOLUME),
         )
 
         self.advanced = Gtk.Expander(label="詳細設定")
@@ -269,15 +398,30 @@ class ReaderWindow(_WindowBase):
             [label for label, _value in PUNCTUATION_CHOICES],
             parent=punctuation_grid,
         )
-        self.punctuation_dropdown.set_selected(punctuation_index(self._cli_punctuation))
+        initial_punctuation = (
+            self._cli_punctuation
+            if self._cli_punctuation is not None
+            else self._saved_state.get("punctuation")
+        )
+        self.punctuation_dropdown.set_selected(punctuation_index(initial_punctuation))
 
         self.spelling_check = Gtk.CheckButton(label="1文字ずつ綴って読む (spelling)")
-        if self._cli_spelling is not None:
-            self.spelling_check.set_active(bool(self._cli_spelling))
+        self.spelling_check.set_active(
+            bool(
+                self._cli_spelling
+                if self._cli_spelling is not None
+                else self._saved_state.get("spelling", False)
+            )
+        )
         advanced_box.append(self.spelling_check)
         self.ssml_check = Gtk.CheckButton(label="テキストを SSML として解釈する")
-        if self._cli_ssml is not None:
-            self.ssml_check.set_active(bool(self._cli_ssml))
+        self.ssml_check.set_active(
+            bool(
+                self._cli_ssml
+                if self._cli_ssml is not None
+                else self._saved_state.get("ssml", False)
+            )
+        )
         advanced_box.append(self.ssml_check)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -328,6 +472,11 @@ class ReaderWindow(_WindowBase):
         if on_changed is not None:
             dropdown.connect("notify::selected", on_changed)
         return dropdown
+
+    def _initial_scale_value(self, key: str, cli_value: int | None, default: int) -> int:
+        if cli_value is not None:
+            return cli_value
+        return int(self._saved_state.get(key, default))
 
     def _add_scale_row(self, row: int, title: str, initial: Any) -> tuple[Any, Any]:
         label = Gtk.Label(label=title, xalign=0)
@@ -478,8 +627,9 @@ class ReaderWindow(_WindowBase):
         label: Any,
         default: int,
         cli_value: int | None,
+        saved_key: str,
     ) -> None:
-        if cli_value is not None:
+        if cli_value is not None or saved_key in self._saved_state:
             return
         value = parse_ssip_int(self._read_client_setting(method_name), default)
         scale.set_value(value)
@@ -490,15 +640,20 @@ class ReaderWindow(_WindowBase):
         if self._settings_synced or self.client is None:
             return
         self._set_scale_from_client(
-            "get_rate", self.rate_scale, self.rate_value, DEFAULT_RATE, self._cli_rate
+            "get_rate", self.rate_scale, self.rate_value, DEFAULT_RATE, self._cli_rate, "rate"
         )
         self._set_scale_from_client(
-            "get_pitch", self.pitch_scale, self.pitch_value, DEFAULT_PITCH, self._cli_pitch
+            "get_pitch", self.pitch_scale, self.pitch_value, DEFAULT_PITCH, self._cli_pitch, "pitch"
         )
         self._set_scale_from_client(
-            "get_volume", self.volume_scale, self.volume_value, DEFAULT_VOLUME, self._cli_volume
+            "get_volume",
+            self.volume_scale,
+            self.volume_value,
+            DEFAULT_VOLUME,
+            self._cli_volume,
+            "volume",
         )
-        if self._cli_punctuation is None:
+        if self._cli_punctuation is None and "punctuation" not in self._saved_state:
             with self._suppress_dropdown_changes():
                 self.punctuation_dropdown.set_selected(
                     punctuation_index(self._read_client_setting("get_punctuation"))
@@ -572,6 +727,8 @@ class ReaderWindow(_WindowBase):
                 status = f"Speech Dispatcher に接続しました（モジュール: {selected_module}）。"
                 if warnings:
                     status += " " + " ".join(warnings)
+                if self._state_warning:
+                    status += f"\n{self._state_warning}"
                 self._set_status(status)
             except Exception as exc:
                 self._close_client()
@@ -842,8 +999,49 @@ class ReaderWindow(_WindowBase):
             return True
         return False
 
+    def _collect_reader_state(self) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "rate": clamp_ssip_value(int(round(self.rate_scale.get_value()))),
+            "pitch": clamp_ssip_value(int(round(self.pitch_scale.get_value()))),
+            "volume": clamp_ssip_value(int(round(self.volume_scale.get_value()))),
+            "spelling": bool(self.spelling_check.get_active()),
+            "ssml": bool(self.ssml_check.get_active()),
+        }
+        if not self._connected:
+            # Keep selections loaded from disk when closing during a failed connection.
+            for key in ("module", "language", "voice", "punctuation"):
+                if key in self._saved_state:
+                    state[key] = self._saved_state[key]
+            return state
+        module = self._current_module()
+        if module:
+            state["module"] = module
+        language = self._current_language()
+        if language:
+            state["language"] = language
+        voice = self._selected_voice()
+        if voice is not None:
+            state["voice"] = voice[0]
+        punctuation = self._selected_punctuation()
+        if punctuation is not None:
+            state["punctuation"] = punctuation
+        return state
+
+    def _save_reader_state(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            save_reader_state(self._state_path, self._collect_reader_state())
+        except Exception as exc:
+            print(
+                f"speech_dispatcher/app.py: failed to save reader settings to "
+                f"{self._state_path}: {exc}",
+                file=sys.stderr,
+            )
+
     def on_close(self, _window: Any) -> bool:
         self._closing = True
+        self._save_reader_state()
         self._close_client()
         return False
 
@@ -908,6 +1106,18 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Start with SSML mode enabled.",
+    )
+    state_group = parser.add_mutually_exclusive_group()
+    state_group.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="JSON file for remembered reader settings (default: XDG config directory).",
+    )
+    state_group.add_argument(
+        "--no-state",
+        action="store_true",
+        help="Do not load or save remembered reader settings.",
     )
     return parser
 

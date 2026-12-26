@@ -4,12 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-REQUESTED_PYTHON="${PYTHON_BIN:-python3}"
-if ! PYTHON_BIN="$(command -v "${REQUESTED_PYTHON}" 2>/dev/null)" || [[ ! -x "${PYTHON_BIN}" ]]; then
-  echo "Python interpreter not found or not executable: ${REQUESTED_PYTHON}" >&2
-  exit 1
-fi
-
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 SPD_DIR="${XDG_CONFIG_HOME}/speech-dispatcher"
 SPD_MODULES_DIR="${SPD_DIR}/modules"
@@ -18,6 +12,8 @@ SYSTEMD_USER_DIR="${XDG_CONFIG_HOME}/systemd/user"
 
 INSTALL_SYSTEMD=0
 UPDATE_VOICES=0
+UNINSTALL=0
+PURGE=0
 for arg in "$@"; do
   case "$arg" in
     --systemd)
@@ -26,9 +22,16 @@ for arg in "$@"; do
     --update-voices)
       UPDATE_VOICES=1
       ;;
+    --uninstall)
+      UNINSTALL=1
+      ;;
+    --purge)
+      PURGE=1
+      ;;
     -h|--help)
       cat <<EOF
 Usage: $(basename "$0") [--systemd] [--update-voices]
+       $(basename "$0") --uninstall [--purge]
 
 Install the Irodori-TTS Speech Dispatcher generic module configuration:
   - ${SPD_MODULES_DIR}/irodori-generic.conf
@@ -39,6 +42,9 @@ Install the Irodori-TTS Speech Dispatcher generic module configuration:
 Options:
   --systemd         Also write the systemd --user service unit.
   --update-voices   Overwrite existing reference WAVs in the config directory.
+  --uninstall       Remove the installed module config and systemd unit.
+  --purge           With --uninstall, also remove ${IRODORI_SPD_DIR}
+                    (config, voices, and saved reader settings).
 
 Override the Python interpreter with PYTHON_BIN=/path/to/python.
 EOF
@@ -50,6 +56,65 @@ EOF
       ;;
   esac
 done
+
+if [[ "$PURGE" -eq 1 && "$UNINSTALL" -ne 1 ]]; then
+  echo "--purge requires --uninstall." >&2
+  exit 1
+fi
+if [[ "$UNINSTALL" -eq 1 ]] && [[ "$INSTALL_SYSTEMD" -eq 1 || "$UPDATE_VOICES" -eq 1 ]]; then
+  echo "--uninstall cannot be combined with --systemd or --update-voices." >&2
+  exit 1
+fi
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  module_conf="${SPD_MODULES_DIR}/irodori-generic.conf"
+  if [[ -e "$module_conf" ]]; then
+    rm -f -- "$module_conf"
+    echo "Removed ${module_conf}"
+  else
+    echo "Not installed: ${module_conf}"
+  fi
+
+  unit_file="${SYSTEMD_USER_DIR}/irodori-tts-spd.service"
+  unit_removed=0
+  if [[ -e "$unit_file" ]]; then
+    rm -f -- "$unit_file"
+    unit_removed=1
+    echo "Removed ${unit_file}"
+  else
+    echo "Not installed: ${unit_file}"
+  fi
+
+  if [[ "$PURGE" -eq 1 ]]; then
+    if [[ -e "$IRODORI_SPD_DIR" ]]; then
+      rm -rf -- "$IRODORI_SPD_DIR"
+      echo "Removed ${IRODORI_SPD_DIR}"
+    else
+      echo "Not present: ${IRODORI_SPD_DIR}"
+    fi
+  else
+    echo "Kept ${IRODORI_SPD_DIR} (use --purge to remove config, voices, and reader state)."
+  fi
+
+  cat <<EOF
+
+Manual steps:
+1. Remove the AddModule/LanguageDefaultModule lines for irodori from ${SPD_DIR}/speechd.conf.
+2. Restart Speech Dispatcher so it stops loading the module.
+EOF
+  if [[ "$unit_removed" -eq 1 ]]; then
+    cat <<EOF
+3. Run: systemctl --user daemon-reload
+EOF
+  fi
+  exit 0
+fi
+
+REQUESTED_PYTHON="${PYTHON_BIN:-python3}"
+if ! PYTHON_BIN="$(command -v "${REQUESTED_PYTHON}" 2>/dev/null)" || [[ ! -x "${PYTHON_BIN}" ]]; then
+  echo "Python interpreter not found or not executable: ${REQUESTED_PYTHON}" >&2
+  exit 1
+fi
 
 escape_sed() {
   printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'

@@ -181,6 +181,10 @@ class SynthesisEngine:
         default_precision = default_precision_for_device(model_device)
         model_precision = config.model_precision or default_precision
         codec_precision = config.codec_precision or default_precision
+        self.model_device = model_device
+        self.codec_device = codec_device
+        self.model_precision = model_precision
+        self.codec_precision = codec_precision
 
         key = RuntimeKey(
             checkpoint=ckpt_path,
@@ -209,6 +213,42 @@ class SynthesisEngine:
             t1 = time.monotonic()
             self.synthesize(text=config.warmup_text, voice=None, rate=0.0, volume=100.0)
             print(f"[irodori-spd] Warmup finished in {time.monotonic() - t1:.2f}s", flush=True)
+
+    def describe(self) -> dict[str, Any]:
+        """Return runtime and voice configuration for diagnostics clients."""
+        cfg = self.config
+        return {
+            "checkpoint": cfg.checkpoint or cfg.hf_checkpoint,
+            "model_device": self.model_device,
+            "model_precision": self.model_precision,
+            "codec_device": self.codec_device,
+            "codec_precision": self.codec_precision,
+            "low_vram": cfg.low_vram,
+            "pin_memory": cfg.pin_memory,
+            "sample_rate": self.sample_rate,
+            "t_schedule_mode": cfg.t_schedule_mode,
+            "num_steps": cfg.num_steps,
+            "cfg_guidance_mode": cfg.cfg_guidance_mode,
+            "cfg_scale_text": cfg.cfg_scale_text,
+            "cfg_scale_speaker": cfg.cfg_scale_speaker,
+            "cfg_scale_voice": cfg.cfg_scale_voice,
+            "cfg_scale_style": cfg.cfg_scale_style,
+            "rf_cuda_graph": cfg.rf_cuda_graph,
+            "mf_cuda_graph": cfg.mf_cuda_graph,
+            "trim_tail": cfg.trim_tail,
+            "voices": {
+                name: {
+                    "ref_wav": profile.ref_wav,
+                    "voice_caption": profile.voice_caption,
+                    "style_caption": profile.style_caption,
+                    "text_prefix": profile.text_prefix,
+                    "text_suffix": profile.text_suffix,
+                    "duration_scale": profile.duration_scale,
+                    "seed": profile.seed,
+                }
+                for name, profile in cfg.voices.items()
+            },
+        }
 
     def synthesize(
         self,
@@ -301,6 +341,18 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                     {
                         "ok": True,
                         "voices": list(server.engine.config.voices.keys()),
+                    },
+                )
+                return
+
+            if cmd == "info":
+                _send_json_line(
+                    conn,
+                    {
+                        "ok": True,
+                        "sample_rate": server.engine.sample_rate,
+                        "voices": list(server.engine.config.voices.keys()),
+                        "runtime": server.engine.describe(),
                     },
                 )
                 return

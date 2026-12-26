@@ -146,6 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--text", default=None, help="Text to synthesize.")
     mode.add_argument("--stdin", action="store_true", help="Read text to synthesize from stdin.")
     mode.add_argument("--ping", action="store_true", help="Check if the daemon is reachable.")
+    mode.add_argument(
+        "--info",
+        action="store_true",
+        help="Print daemon runtime configuration and voice details as JSON.",
+    )
     mode.add_argument("--list-voices", action="store_true", help="Print configured voice names.")
     return parser
 
@@ -157,6 +162,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.ping:
             header, _ = send_request(args.socket, {"cmd": "ping"}, timeout=args.timeout)
             print(json.dumps(header, ensure_ascii=False))
+            return 0
+
+        if args.info:
+            header, _ = send_request(args.socket, {"cmd": "info"}, timeout=args.timeout)
+            print(json.dumps(header, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
 
         if args.list_voices:

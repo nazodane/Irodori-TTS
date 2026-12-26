@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -228,6 +229,22 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.main(["--cfg-scale-text", "nan"])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             tune_voices.main(["--cfg-scale-voice", "-1"])
+
+    def test_tune_voices_list_presets(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = tune_voices.main(["--list-presets"])
+        self.assertEqual(rc, 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), len(tune_voices.PRESET_SPECS))
+        for spec, line in zip(tune_voices.PRESET_SPECS, lines, strict=True):
+            self.assertTrue(line.startswith(f"{spec.name}: "), line)
+        with self.assertRaisesRegex(ValueError, "--list-presets"):
+            tune_voices.main(["--list-presets", "--voices", "default"])
+        with self.assertRaisesRegex(ValueError, "--list-presets"):
+            tune_voices.main(["--list-presets", "--apply"])
 
     def test_tune_voices_select_voice_names(self) -> None:
         from speech_dispatcher import tune_voices
@@ -482,10 +499,72 @@ class ReaderAppHelperTests(unittest.TestCase):
             ["--volume", "101"],
             ["--rate", "fast"],
             ["--punctuation", "bogus"],
+            ["--state-file", "a.json", "--no-state"],
         ):
             with self.subTest(bad_args=bad_args):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     parser.parse_args(bad_args)
+        parsed = parser.parse_args(["--state-file", "reader.json"])
+        self.assertEqual(parsed.state_file, Path("reader.json"))
+        self.assertFalse(parsed.no_state)
+        parsed = parser.parse_args(["--no-state"])
+        self.assertTrue(parsed.no_state)
+
+    def test_reader_state_validation_and_roundtrip(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state" / "reader.json"
+            self.assertEqual(reader_app.load_reader_state(path), {})
+            state = {
+                "module": "irodori",
+                "language": "ja",
+                "voice": "calm_female",
+                "rate": -20,
+                "pitch": 15,
+                "volume": 100,
+                "punctuation": "some",
+                "spelling": True,
+                "ssml": False,
+            }
+            reader_app.save_reader_state(path, state)
+            self.assertEqual(reader_app.load_reader_state(path), state)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), state)
+            with self.assertRaisesRegex(ValueError, "Unknown key"):
+                reader_app.validate_reader_state({"unexpected": 1})
+            with self.assertRaisesRegex(ValueError, "rate"):
+                reader_app.validate_reader_state({"rate": True})
+            with self.assertRaisesRegex(ValueError, "volume"):
+                reader_app.validate_reader_state({"volume": 101})
+            with self.assertRaisesRegex(ValueError, "punctuation"):
+                reader_app.validate_reader_state({"punctuation": "bogus"})
+            with self.assertRaisesRegex(ValueError, "spelling"):
+                reader_app.validate_reader_state({"spelling": 1})
+            with self.assertRaisesRegex(ValueError, "module"):
+                reader_app.validate_reader_state({"module": ""})
+            path.write_text("not json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid reader state file"):
+                reader_app.load_reader_state(path)
+
+    def test_reader_state_path_respects_environment(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        with patch.dict(
+            os.environ,
+            {"XDG_CONFIG_HOME": "/tmp/xdg-test", "IRODORI_SPD_READER_STATE": ""},
+        ):
+            self.assertEqual(
+                reader_app.default_reader_state_path(),
+                Path("/tmp/xdg-test/irodori-tts-spd/reader-state.json"),
+            )
+        with patch.dict(
+            os.environ,
+            {"IRODORI_SPD_READER_STATE": "~/custom-reader.json"},
+        ):
+            self.assertEqual(
+                reader_app.default_reader_state_path(),
+                Path("~/custom-reader.json").expanduser(),
+            )
 
 
 class _FakeEngine:
@@ -493,6 +572,15 @@ class _FakeEngine:
         self.config = config
         self.sample_rate = 16000
         self.calls: list[dict[str, object]] = []
+
+    def describe(self) -> dict[str, object]:
+        return {
+            "checkpoint": self.config.checkpoint or self.config.hf_checkpoint,
+            "model_device": "cpu",
+            "voices": {
+                name: {"duration_scale": p.duration_scale} for name, p in self.config.voices.items()
+            },
+        }
 
     def synthesize(
         self,
@@ -554,6 +642,22 @@ class SocketProtocolTests(unittest.TestCase):
 
         header, _ = client.send_request(self.sock_path, {"cmd": "list_voices"})
         self.assertEqual(header["voices"], list(self.config.voices.keys()))
+
+        header, body = client.send_request(self.sock_path, {"cmd": "info"})
+        self.assertTrue(header["ok"])
+        self.assertEqual(header["sample_rate"], 16000)
+        self.assertEqual(header["voices"], list(self.config.voices.keys()))
+        self.assertEqual(header["runtime"]["model_device"], "cpu")
+        self.assertIn("calm_female", header["runtime"]["voices"])
+        self.assertEqual(body, b"")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = client.main(["--socket", str(self.sock_path), "--info"])
+        self.assertEqual(rc, 0)
+        cli_header = json.loads(out.getvalue())
+        self.assertTrue(cli_header["ok"])
+        self.assertEqual(cli_header["runtime"]["model_device"], "cpu")
 
     def test_request_validation_errors(self) -> None:
         cases = [
@@ -816,6 +920,54 @@ class SocketProtocolTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(dest.read_bytes(), source.read_bytes())
+
+    def test_install_script_uninstall_and_purge(self) -> None:
+        xdg_dir = Path(self.tmp.name) / "xdg-uninstall"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(xdg_dir)
+        env["PYTHON_BIN"] = sys.executable
+        install = ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")]
+        proc = subprocess.run(
+            [*install, "--systemd"], env=env, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori-generic.conf"
+        unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
+        cfg_dir = xdg_dir / "irodori-tts-spd"
+        self.assertTrue(mod_conf.exists())
+        self.assertTrue(unit.exists())
+        self.assertTrue((cfg_dir / "config.json").exists())
+
+        proc = subprocess.run(
+            [*install, "--uninstall"], env=env, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertFalse(mod_conf.exists())
+        self.assertFalse(unit.exists())
+        self.assertTrue((cfg_dir / "config.json").exists())
+        self.assertTrue((cfg_dir / "voices" / "default.wav").exists())
+        self.assertIn("--purge", proc.stdout)
+
+        proc = subprocess.run(
+            [*install, "--uninstall", "--purge"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertFalse(cfg_dir.exists())
+
+        for bad_args in (
+            ["--purge"],
+            ["--uninstall", "--systemd"],
+            ["--uninstall", "--update-voices"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                proc = subprocess.run(
+                    [*install, *bad_args], env=env, capture_output=True, text=True, check=False
+                )
+                self.assertNotEqual(proc.returncode, 0)
 
     def test_install_script_rejects_missing_python(self) -> None:
         xdg_dir = Path(self.tmp.name) / "xdg-invalid"

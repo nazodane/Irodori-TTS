@@ -552,6 +552,11 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"Override config {field_name} during candidate search and verification.",
         )
     parser.add_argument(
+        "--list-presets",
+        action="store_true",
+        help="Print available preset names and style captions, then exit without loading a model.",
+    )
+    parser.add_argument(
         "--audit-only",
         action="store_true",
         help="Skip candidate search; synthesize and analyze the configured presets directly.",
@@ -598,6 +603,14 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--apply cannot be combined with --audit-only.")
     if not args.verify_text.strip():
         raise ValueError("--verify-text must not be empty.")
+    if args.list_presets:
+        if args.audit_only or args.apply or args.voices is not None:
+            raise ValueError(
+                "--list-presets cannot be combined with --audit-only, --apply, or --voices."
+            )
+        for spec in PRESET_SPECS:
+            print(f"{spec.name}: {spec.style_caption}")
+        return 0
 
     cfg = ServerConfig.load(args.config)
     spec_by_name = {spec.name: spec for spec in PRESET_SPECS}
