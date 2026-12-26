@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Persistent Unix-socket synthesis daemon for Speech Dispatcher.
+
+Keeps Irodori-TTS loaded in memory across ``spd-say`` invocations and Speech Dispatcher
+idle timeouts (``Timeout 5`` by default).
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import select
+import signal
+import socket
+import socketserver
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+# Allow running directly as `python3 speech_dispatcher/server.py` from any cwd.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from speech_dispatcher.config import (  # noqa: E402
+    ServerConfig,
+    apply_text_prefix,
+    default_config_path,
+    default_socket_path,
+    rate_to_duration_scale,
+    volume_to_gain,
+)
+
+MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB safety cap per JSON command line.
+
+
+def encode_pcm16_wav_bytes(audio_tensor: Any, sample_rate: int, gain: float = 1.0) -> bytes:
+    """Encode a (channels, samples) float tensor into PCM_16 WAV bytes in memory."""
+    import torch
+
+    audio = audio_tensor.detach().to(device="cpu", dtype=torch.float32)
+    if audio.ndim == 1:
+        audio = audio.unsqueeze(0)
+    if gain != 1.0:
+        audio = audio * float(gain)
+    pcm = (audio.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
+    channels = int(pcm.shape[0])
+    # Interleave channels if stereo/multi-channel.
+    raw = pcm.transpose(0, 1).contiguous().numpy().tobytes()
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(int(sample_rate))
+        wav_file.writeframes(raw)
+    return buf.getvalue()
+
+
+def _client_disconnected(sock: socket.socket) -> bool:
+    """Return True if the peer closed the connection while waiting for synthesis."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        data = sock.recv(1, socket.MSG_PEEK)
+        return data == b""
+    except OSError:
+        return True
+
+
+def _send_json_line(conn: socket.socket, payload: dict[str, Any]) -> None:
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    conn.sendall(line)
+
+
+def _read_json_line(conn: socket.socket) -> dict[str, Any]:
+    buf = bytearray()
+    while True:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            buf.extend(chunk[:nl])
+            break
+        buf.extend(chunk)
+        if len(buf) > MAX_REQUEST_BYTES:
+            raise ValueError(f"Request line exceeded {MAX_REQUEST_BYTES} bytes.")
+    if not buf:
+        raise ValueError("Empty request.")
+    obj = json.loads(buf.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("Request JSON must be an object.")
+    return obj
+
+
+class SynthesisEngine:
+    """Wrapper around InferenceRuntime with Speech Dispatcher voice/parameter handling."""
+
+    def __init__(self, config: ServerConfig) -> None:
+        from irodori_tts.inference_runtime import (
+            InferenceRuntime,
+            RuntimeKey,
+            default_runtime_device,
+            download_hf_checkpoint,
+        )
+
+        self.config = config
+        self._lock = threading.Lock()
+
+        if config.checkpoint is not None:
+            ckpt_path = str(Path(config.checkpoint).expanduser().resolve())
+        else:
+            assert config.hf_checkpoint is not None
+            print(f"[irodori-spd] Resolving checkpoint: {config.hf_checkpoint}", flush=True)
+            ckpt_path = str(download_hf_checkpoint(config.hf_checkpoint))
+
+        model_device = config.model_device or default_runtime_device()
+        codec_device = config.codec_device or model_device
+        default_precision = "fp16" if model_device.startswith("cuda") else "fp32"
+        model_precision = config.model_precision or default_precision
+        codec_precision = config.codec_precision or default_precision
+
+        key = RuntimeKey(
+            checkpoint=ckpt_path,
+            model_device=model_device,
+            codec_repo=config.codec_repo,
+            model_precision=model_precision,
+            codec_device=codec_device,
+            codec_precision=codec_precision,
+            low_vram=config.low_vram,
+            pin_memory=config.pin_memory,
+        )
+        print(
+            f"[irodori-spd] Loading model on {model_device} ({model_precision}), "
+            f"codec on {codec_device} ({codec_precision}), low_vram={config.low_vram}",
+            flush=True,
+        )
+        t0 = time.monotonic()
+        self.runtime = InferenceRuntime.from_key(key)
+        elapsed = time.monotonic() - t0
+        print(f"[irodori-spd] Model loaded in {elapsed:.2f}s", flush=True)
+
+        self.sample_rate = int(self.runtime.codec.sample_rate)
+
+        if config.warmup and config.warmup_text:
+            print("[irodori-spd] Running warmup synthesis...", flush=True)
+            t1 = time.monotonic()
+            self.synthesize(text=config.warmup_text, voice=None, rate=0.0, volume=100.0)
+            print(f"[irodori-spd] Warmup finished in {time.monotonic() - t1:.2f}s", flush=True)
+
+    def synthesize(
+        self,
+        *,
+        text: str,
+        voice: str | None = None,
+        rate: float = 0.0,
+        volume: float = 100.0,
+        pitch: float = 0.0,  # Accepted for protocol compatibility; unused by Irodori-TTS.
+        language: str | None = None,
+        conn: socket.socket | None = None,
+    ) -> tuple[bytes, int, float]:
+        del pitch, language
+        voice_name, profile = self.config.resolve_voice(voice)
+        prepared_text = apply_text_prefix(text, profile.text_prefix, profile.text_suffix)
+        if not prepared_text:
+            return b"", self.sample_rate, 0.0
+
+        gain = volume_to_gain(volume)
+        if gain <= 0.0:
+            return b"", self.sample_rate, 0.0
+
+        duration_scale = rate_to_duration_scale(rate, base_scale=profile.duration_scale)
+
+        from irodori_tts.inference_runtime import SamplingRequest
+
+        req = SamplingRequest(
+            text=prepared_text,
+            voice_caption=profile.voice_caption,
+            style_caption=profile.style_caption,
+            ref_wav=profile.ref_wav,
+            duration_scale=duration_scale,
+            seed=profile.seed,
+            num_steps=self.config.num_steps,
+            t_schedule_mode=self.config.t_schedule_mode,
+            cfg_guidance_mode=self.config.cfg_guidance_mode,
+            cfg_scale_text=self.config.cfg_scale_text,
+            cfg_scale_speaker=self.config.cfg_scale_speaker,
+            cfg_scale_voice=self.config.cfg_scale_voice,
+            cfg_scale_style=self.config.cfg_scale_style,
+            rf_cuda_graph=self.config.rf_cuda_graph,
+            mf_cuda_graph=self.config.mf_cuda_graph,
+            trim_tail=self.config.trim_tail,
+        )
+
+        with self._lock:
+            if conn is not None and _client_disconnected(conn):
+                print("[irodori-spd] Skipping cancelled request", flush=True)
+                return b"", self.sample_rate, 0.0
+            t0 = time.monotonic()
+            result = self.runtime.synthesize(req)
+            synth_ms = (time.monotonic() - t0) * 1000.0
+
+        wav_bytes = encode_pcm16_wav_bytes(result.audio, result.sample_rate, gain=gain)
+        duration_s = float(result.audio.shape[-1]) / float(result.sample_rate)
+        print(
+            f"[irodori-spd] voice={voice_name} chars={len(text)} "
+            f"rate={rate:.0f} scale={duration_scale:.2f} vol={volume:.0f} "
+            f"audio={duration_s:.2f}s synth={synth_ms:.0f}ms",
+            flush=True,
+        )
+        return wav_bytes, int(result.sample_rate), duration_s
+
+
+class _RequestHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        conn: socket.socket = self.request
+        server: _UnixServer = self.server  # type: ignore[assignment]
+        try:
+            req = _read_json_line(conn)
+            cmd = req.get("cmd", "synthesize")
+
+            if cmd == "ping":
+                _send_json_line(
+                    conn,
+                    {
+                        "ok": True,
+                        "sample_rate": server.engine.sample_rate,
+                        "voices": list(server.engine.config.voices.keys()),
+                    },
+                )
+                return
+
+            if cmd == "list_voices":
+                _send_json_line(
+                    conn,
+                    {
+                        "ok": True,
+                        "voices": list(server.engine.config.voices.keys()),
+                    },
+                )
+                return
+
+            if cmd != "synthesize":
+                _send_json_line(conn, {"ok": False, "error": f"Unknown command: {cmd!r}"})
+                return
+
+            text = req.get("text", "")
+            if not isinstance(text, str):
+                raise ValueError("'text' must be a string.")
+            voice = req.get("voice")
+            if voice is not None and not isinstance(voice, str):
+                raise ValueError("'voice' must be a string or null.")
+            rate = float(req.get("rate", 0.0))
+            volume = float(req.get("volume", 100.0))
+            pitch = float(req.get("pitch", 0.0))
+            language = req.get("language")
+            if language is not None and not isinstance(language, str):
+                raise ValueError("'language' must be a string or null.")
+
+            wav_bytes, sample_rate, duration_s = server.engine.synthesize(
+                text=text,
+                voice=voice,
+                rate=rate,
+                volume=volume,
+                pitch=pitch,
+                language=language,
+                conn=conn,
+            )
+            _send_json_line(
+                conn,
+                {
+                    "ok": True,
+                    "content_length": len(wav_bytes),
+                    "sample_rate": sample_rate,
+                    "duration": round(duration_s, 4),
+                },
+            )
+            if wav_bytes:
+                conn.sendall(wav_bytes)
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            print(f"[irodori-spd] Error handling request: {exc}", file=sys.stderr, flush=True)
+            try:
+                _send_json_line(conn, {"ok": False, "error": str(exc)})
+            except OSError:
+                pass
+
+
+class _UnixServer(socketserver.ThreadingUnixStreamServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, socket_path: str, handler_class: type, engine: SynthesisEngine) -> None:
+        self.engine = engine
+        super().__init__(socket_path, handler_class)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Persistent Irodori-TTS daemon for Speech Dispatcher."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"JSON config file (default: {default_config_path()} if it exists).",
+    )
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=default_socket_path(),
+        help="Unix domain socket path to listen on.",
+    )
+    parser.add_argument("--hf-checkpoint", default=None, help="Override HF checkpoint repo ID.")
+    parser.add_argument("--checkpoint", default=None, help="Override local checkpoint path.")
+    parser.add_argument("--model-device", default=None, help="Override model device.")
+    parser.add_argument("--codec-device", default=None, help="Override codec device.")
+    parser.add_argument("--model-precision", default=None, help="Override model precision.")
+    parser.add_argument("--codec-precision", default=None, help="Override codec precision.")
+    parser.add_argument(
+        "--low-vram",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep idle CUDA weights in system RAM between syntheses.",
+    )
+    parser.add_argument(
+        "--t-schedule-mode",
+        choices=("linear", "nonuniform", "sway"),
+        default=None,
+        help="Override RF schedule mode.",
+    )
+    parser.add_argument("--num-steps", type=int, default=None, help="Override sampling step count.")
+    parser.add_argument(
+        "--warmup",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run a short warmup synthesis on startup.",
+    )
+    return parser
+
+
+def _load_config_with_overrides(args: argparse.Namespace) -> ServerConfig:
+    base_dir: Path | None = None
+    if args.config is not None:
+        raw_path = args.config.expanduser().resolve()
+        if not raw_path.exists():
+            raise FileNotFoundError(f"Config file not found: {raw_path}")
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        base_dir = raw_path.parent
+    else:
+        default_path = default_config_path()
+        if default_path.exists():
+            raw = json.loads(default_path.read_text(encoding="utf-8"))
+            base_dir = default_path.resolve().parent
+        else:
+            raw = {}
+
+    if args.checkpoint is not None:
+        raw["checkpoint"] = args.checkpoint
+        raw["hf_checkpoint"] = None
+    elif args.hf_checkpoint is not None:
+        raw["hf_checkpoint"] = args.hf_checkpoint
+        raw["checkpoint"] = None
+
+    for field_name in (
+        "model_device",
+        "codec_device",
+        "model_precision",
+        "codec_precision",
+        "low_vram",
+        "t_schedule_mode",
+        "num_steps",
+        "warmup",
+    ):
+        value = getattr(args, field_name)
+        if value is not None:
+            raw[field_name] = value
+
+    return ServerConfig.from_dict(raw, base_dir=base_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = _load_config_with_overrides(args)
+
+    sock_path = Path(args.socket).expanduser()
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if sock_path.exists():
+        sock_path.unlink()
+
+    engine = SynthesisEngine(config)
+    server = _UnixServer(str(sock_path), _RequestHandler, engine)
+    os.chmod(sock_path, 0o600)
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        print(f"[irodori-spd] Received signal {signum}, shutting down...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    print(f"[irodori-spd] Listening on {sock_path}", flush=True)
+    print(f"[irodori-spd] Voices: {', '.join(config.voices.keys())}", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        if sock_path.exists():
+            sock_path.unlink()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

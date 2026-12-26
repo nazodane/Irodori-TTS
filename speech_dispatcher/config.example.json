@@ -1,0 +1,110 @@
+{
+  "hf_checkpoint": "Aratako/Irodori-TTS-v5-Small",
+  "codec_repo": "Aratako/Semantic-DACVAE-Japanese-32dim",
+  "model_device": null,
+  "codec_device": null,
+  "model_precision": null,
+  "codec_precision": null,
+  "low_vram": false,
+  "pin_memory": true,
+  "t_schedule_mode": "nonuniform",
+  "num_steps": null,
+  "cfg_guidance_mode": "independent",
+  "cfg_scale_text": 3.0,
+  "cfg_scale_speaker": 4.8,
+  "cfg_scale_voice": 5.0,
+  "cfg_scale_style": 5.5,
+  "rf_cuda_graph": true,
+  "mf_cuda_graph": true,
+  "trim_tail": true,
+  "warmup": true,
+  "warmup_text": "こんにちは。",
+  "voices": {
+    "default": {
+      "ref_wav": "voices/default.wav",
+      "style_caption": "親しみやすく魅力的な話し方。自然な笑顔が浮かぶような抑揚と、はっきりした明瞭な発音で読む。",
+      "text_prefix": "[cheerful, smiling tone]",
+      "duration_scale": 0.98
+    },
+    "news_female": {
+      "ref_wav": "voices/news_female.wav",
+      "style_caption": "知的で華やか、聞き取りやすいアナウンサー風の口調。適度な抑揚と上品な明るさを添えて明瞭に読む。",
+      "text_prefix": "[composed, professional newsreading tone]",
+      "duration_scale": 0.96
+    },
+    "calm_female": {
+      "ref_wav": "voices/calm_female.wav",
+      "style_caption": "優しく包み込むような、微笑みを帯びた穏やかな語り口。綺麗な抑揚と明瞭な発音で丁寧に読む。",
+      "text_prefix": "[gentle, reassuring]",
+      "duration_scale": 1.0
+    },
+    "cool_female": {
+      "ref_wav": "voices/cool_female.wav",
+      "style_caption": "A cool, confident, composed delivery with subtle charm, crisp diction, and poised melodic intonation.",
+      "text_prefix": "[serious, composed]",
+      "duration_scale": 0.99
+    },
+    "soft_female": {
+      "ref_wav": "voices/soft_female.wav",
+      "style_caption": "A gentle, shy, tender soft-spoken delivery with sweet melodic inflection and clear close-mic diction.",
+      "text_prefix": "<soft>[gentle, breathy]",
+      "text_suffix": "</soft>",
+      "duration_scale": 1.04
+    },
+    "whisper_female": {
+      "ref_wav": "voices/whisper_female.wav",
+      "style_caption": "A sweet, intimate, tender whispered delivery close to the microphone, silky airy breath and crystal-clear articulation.",
+      "text_prefix": "<whisper>[tender, breathy]",
+      "text_suffix": "</whisper>",
+      "duration_scale": 1.04
+    },
+    "bright_female": {
+      "ref_wav": "voices/bright_female.wav",
+      "style_caption": "弾けるように明るく、親しみやすい快活な話し方。豊かな抑揚とはきはきした発音で楽しく読む。",
+      "text_prefix": "[cheerful, animated]",
+      "duration_scale": 0.94
+    },
+    "calm_male": {
+      "ref_wav": "voices/calm_male.wav",
+      "style_caption": "優しく頼もしい、落ち着いた魅力的な語り口。心地よい抑揚と明瞭な発音で丁寧に話す。",
+      "text_prefix": "[gentle, reassuring]",
+      "duration_scale": 0.99
+    },
+    "news_male": {
+      "ref_wav": "voices/news_male.wav",
+      "style_caption": "知的で精悍、品格のある落ち着いた話し方。歯切れよく明瞭な発音で読む。",
+      "text_prefix": "[composed, professional newsreading tone]",
+      "duration_scale": 0.96
+    },
+    "deep_male": {
+      "ref_wav": "voices/deep_male.wav",
+      "style_caption": "落ち着きと貫禄のある魅力的な低い語り口。余裕のあるリズムと明瞭な発音で語る。",
+      "text_prefix": "[solemn, measured narration]",
+      "duration_scale": 1.03
+    },
+    "elder_male": {
+      "ref_wav": "voices/elder_male.wav",
+      "style_caption": "A wise, warm, genial storytelling delivery with noble poise, relaxed rhythm, and crisp clear diction.",
+      "text_prefix": "[calm, reflective narration]",
+      "duration_scale": 1.06
+    },
+    "bright_male": {
+      "ref_wav": "voices/bright_male.wav",
+      "style_caption": "爽やかで勢いのある、生き生きとした話し方。弾むような抑揚とはきはきした発音で話す。",
+      "text_prefix": "[animated, conversational]",
+      "duration_scale": 0.94
+    },
+    "boy": {
+      "ref_wav": "voices/boy.wav",
+      "style_caption": "明るく前向きで、生き生きとした少年の話し方。弾むリズムとはっきりした発音で元気に話す。",
+      "text_prefix": "[cheerful, energetic]",
+      "duration_scale": 0.93
+    },
+    "girl": {
+      "ref_wav": "voices/girl.wav",
+      "style_caption": "A joyful, adorable, lively delivery with sweet bouncy intonation and crisp clear diction.",
+      "text_prefix": "[cheerful, smiling tone]",
+      "duration_scale": 0.95
+    }
+  }
+}

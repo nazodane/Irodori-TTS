@@ -1,0 +1,444 @@
+"""Unit and protocol tests for the Speech Dispatcher integration."""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+
+from speech_dispatcher import client, server
+from speech_dispatcher.config import (
+    ServerConfig,
+    VoiceProfile,
+    apply_text_prefix,
+    rate_to_duration_scale,
+    volume_to_gain,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class ConfigAndMappingTests(unittest.TestCase):
+    def test_rate_to_duration_scale(self) -> None:
+        self.assertAlmostEqual(rate_to_duration_scale(0), 1.0)
+        self.assertAlmostEqual(rate_to_duration_scale(100), 0.5)
+        self.assertAlmostEqual(rate_to_duration_scale(-100), 2.0)
+        self.assertAlmostEqual(rate_to_duration_scale(200), 0.5)
+        self.assertAlmostEqual(rate_to_duration_scale(100, base_scale=0.4), 0.3)
+        self.assertAlmostEqual(rate_to_duration_scale(-100, base_scale=2.0), 3.0)
+
+    def test_volume_to_gain(self) -> None:
+        self.assertAlmostEqual(volume_to_gain(100), 1.0)
+        self.assertAlmostEqual(volume_to_gain(0), 0.5)
+        self.assertAlmostEqual(volume_to_gain(-100), 0.0)
+        self.assertAlmostEqual(volume_to_gain(150), 1.0)
+        self.assertAlmostEqual(volume_to_gain(-150), 0.0)
+
+    def test_apply_text_prefix(self) -> None:
+        self.assertEqual(
+            apply_text_prefix("こんにちは。", "[calm, clear]"),
+            "[calm, clear]こんにちは。",
+        )
+        self.assertEqual(
+            apply_text_prefix("[cheerful]こんにちは。", "[calm, clear]"),
+            "[cheerful]こんにちは。",
+        )
+        self.assertEqual(
+            apply_text_prefix("<soft>おやすみ。</soft>", "[calm, clear]"),
+            "<soft>おやすみ。</soft>",
+        )
+        self.assertEqual(
+            apply_text_prefix("おやすみ。", "<whisper>[gentle, breathy]", "</whisper>"),
+            "<whisper>[gentle, breathy]おやすみ。</whisper>",
+        )
+        self.assertEqual(
+            apply_text_prefix(
+                "<soft>おやすみ。</soft>", "<whisper>[gentle, breathy]", "</whisper>"
+            ),
+            "<soft>おやすみ。</soft>",
+        )
+        self.assertEqual(apply_text_prefix("   ", "[calm, clear]"), "")
+
+    def test_voice_profile_rejects_both_voice_caption_and_ref_wav(self) -> None:
+        with self.assertRaises(ValueError):
+            VoiceProfile(voice_caption="a woman", ref_wav="ref.wav")
+
+    def test_server_config_rejects_unknown_keys(self) -> None:
+        with self.assertRaises(ValueError):
+            ServerConfig.from_dict({"unknown_option": True})
+        with self.assertRaises(ValueError):
+            ServerConfig.from_dict({"voices": {"default": {"typo_key": "x"}}})
+
+    def test_server_config_rejects_invalid_checkpoint_combination(self) -> None:
+        with self.assertRaises(ValueError):
+            ServerConfig.from_dict({"checkpoint": "a.pt", "hf_checkpoint": "org/model"})
+        with self.assertRaises(ValueError):
+            ServerConfig.from_dict({"checkpoint": None, "hf_checkpoint": None})
+
+    def test_example_config_loads_and_resolves_voices(self) -> None:
+        example_path = REPO_ROOT / "speech_dispatcher" / "config.example.json"
+        cfg = ServerConfig.load(example_path)
+        name, profile = cfg.resolve_voice("calm_female")
+        self.assertEqual(name, "calm_female")
+        self.assertIsNotNone(profile.ref_wav)
+        for vname, vprofile in cfg.voices.items():
+            self.assertIsNotNone(vprofile.ref_wav, vname)
+            assert vprofile.ref_wav is not None
+            self.assertTrue(Path(vprofile.ref_wav).is_absolute(), vname)
+            self.assertTrue(Path(vprofile.ref_wav).exists(), vprofile.ref_wav)
+        fallback_name, _ = cfg.resolve_voice("nonexistent")
+        self.assertEqual(fallback_name, "default")
+
+    def test_tune_voices_specs_match_example_config_and_score(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        cfg = ServerConfig.load(REPO_ROOT / "speech_dispatcher" / "config.example.json")
+        spec_names = {spec.name for spec in tune_voices.PRESET_SPECS}
+        self.assertEqual(spec_names, set(cfg.voices.keys()))
+
+        whisper_spec = next(s for s in tune_voices.PRESET_SPECS if s.name == "whisper_female")
+        good_whisper = {
+            "dur": 6.0,
+            "yin_f0": 350.0,
+            "cep_f0": 350.0,
+            "iqr_st": 5.0,
+            "periodic": 2.0,
+            "cent": 2800.0,
+            "roll": 5000.0,
+            "e_low": 0.5,
+            "e_mid": 20.0,
+            "e_pres": 55.0,
+            "e_hf": 18.0,
+            "e_air": 2.0,
+            "rms_db": -20.0,
+        }
+        bad_boomy = {
+            **good_whisper,
+            "periodic": 45.0,
+            "cent": 600.0,
+            "e_low": 90.0,
+            "e_pres": 1.0,
+            "e_hf": 0.5,
+        }
+        self.assertGreater(
+            tune_voices.score_candidate(whisper_spec, good_whisper),
+            tune_voices.score_candidate(whisper_spec, bad_boomy),
+        )
+
+        male_spec = next(s for s in tune_voices.PRESET_SPECS if s.name == "deep_male")
+        good_male = {
+            "dur": 5.8,
+            "yin_f0": 100.0,
+            "cep_f0": 98.0,
+            "iqr_st": 3.8,
+            "periodic": 25.0,
+            "cent": 1500.0,
+            "roll": 2800.0,
+            "e_low": 55.0,
+            "e_mid": 25.0,
+            "e_pres": 18.0,
+            "e_hf": 2.0,
+            "e_air": 0.2,
+            "rms_db": -17.0,
+        }
+        high_male = {**good_male, "yin_f0": 185.0, "cep_f0": 185.0}
+        self.assertGreater(
+            tune_voices.score_candidate(male_spec, good_male),
+            tune_voices.score_candidate(male_spec, high_male),
+        )
+
+    def test_generic_conf_voices_match_example_config(self) -> None:
+        import re
+
+        cfg = ServerConfig.load(REPO_ROOT / "speech_dispatcher" / "config.example.json")
+        conf_text = (REPO_ROOT / "speech_dispatcher" / "irodori-generic.conf").read_text(
+            encoding="utf-8"
+        )
+        conf_voices = set(
+            re.findall(r'^AddVoice\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"', conf_text, flags=re.MULTILINE)
+        )
+        self.assertEqual(conf_voices, set(cfg.voices.keys()))
+        for name, profile in cfg.voices.items():
+            if profile.text_prefix.startswith("<whisper>"):
+                self.assertTrue(profile.text_suffix.endswith("</whisper>"), name)
+            if profile.text_prefix.startswith("<soft>"):
+                self.assertTrue(profile.text_suffix.endswith("</soft>"), name)
+
+    def test_encode_pcm16_wav_bytes_applies_gain_and_clips(self) -> None:
+        audio = torch.tensor([[0.0, 0.5, -0.5, 2.0]], dtype=torch.float32)
+        wav_bytes = server.encode_pcm16_wav_bytes(audio, 48000, gain=0.5)
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 48000)
+            self.assertEqual(wf.getnframes(), 4)
+            samples = struct.unpack("<4h", wf.readframes(4))
+        self.assertEqual(samples[0], 0)
+        self.assertAlmostEqual(samples[1], round(0.25 * 32767), delta=1)
+        self.assertAlmostEqual(samples[2], round(-0.25 * 32767), delta=1)
+        self.assertEqual(samples[3], 32767)
+
+
+class _FakeEngine:
+    def __init__(self, config: ServerConfig) -> None:
+        self.config = config
+        self.sample_rate = 16000
+        self.calls: list[dict[str, object]] = []
+
+    def synthesize(
+        self,
+        *,
+        text: str,
+        voice: str | None = None,
+        rate: float = 0.0,
+        volume: float = 100.0,
+        pitch: float = 0.0,
+        language: str | None = None,
+        conn: socket.socket | None = None,
+    ) -> tuple[bytes, int, float]:
+        del conn
+        self.calls.append(
+            {
+                "text": text,
+                "voice": voice,
+                "rate": rate,
+                "volume": volume,
+                "pitch": pitch,
+                "language": language,
+            }
+        )
+        if text == "TRIGGER_ERROR":
+            raise RuntimeError("boom")
+        audio = torch.zeros((1, 160), dtype=torch.float32)
+        return (
+            server.encode_pcm16_wav_bytes(audio, self.sample_rate, gain=1.0),
+            self.sample_rate,
+            0.01,
+        )
+
+
+class SocketProtocolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sock_path = Path(self.tmp.name) / "irodori.sock"
+        self.config = ServerConfig.load(REPO_ROOT / "speech_dispatcher" / "config.example.json")
+        self.engine = _FakeEngine(self.config)
+        self.unix_server = server._UnixServer(
+            str(self.sock_path),
+            server._RequestHandler,
+            self.engine,  # type: ignore[arg-type]
+        )
+        self.thread = threading.Thread(target=self.unix_server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.unix_server.shutdown()
+        self.unix_server.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def test_ping_and_list_voices(self) -> None:
+        header, body = client.send_request(self.sock_path, {"cmd": "ping"})
+        self.assertTrue(header["ok"])
+        self.assertEqual(header["sample_rate"], 16000)
+        self.assertEqual(body, b"")
+
+        header, _ = client.send_request(self.sock_path, {"cmd": "list_voices"})
+        self.assertEqual(header["voices"], list(self.config.voices.keys()))
+
+    def test_client_cli_streams_wav_over_stdout_with_special_chars(self) -> None:
+        sample_text = "-n こんにちは It's $(id) `uname`\n二行目。"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "speech_dispatcher" / "client.py"),
+                "--socket",
+                str(self.sock_path),
+                "--stdin",
+                "--voice",
+                "calm_female",
+                "--rate",
+                "25",
+                "--volume",
+                "80",
+                "--pitch",
+                "-10",
+                "--language",
+                "ja",
+            ],
+            input=sample_text.encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+        with wave.open(io.BytesIO(proc.stdout), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 16000)
+            self.assertEqual(wf.getnframes(), 160)
+        self.assertEqual(len(self.engine.calls), 1)
+        self.assertEqual(self.engine.calls[0]["text"], sample_text)
+        self.assertEqual(self.engine.calls[0]["voice"], "calm_female")
+        self.assertEqual(self.engine.calls[0]["rate"], 25.0)
+        self.assertEqual(self.engine.calls[0]["volume"], 80.0)
+        self.assertEqual(self.engine.calls[0]["pitch"], -10.0)
+        self.assertEqual(self.engine.calls[0]["language"], "ja")
+
+    def test_client_reports_server_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            client.send_request(
+                self.sock_path,
+                {"cmd": "synthesize", "text": "TRIGGER_ERROR"},
+            )
+
+    def test_client_reports_missing_socket(self) -> None:
+        missing = Path(self.tmp.name) / "missing.sock"
+        with self.assertRaises(FileNotFoundError):
+            client.send_request(missing, {"cmd": "ping"})
+
+    def test_client_skips_blank_text(self) -> None:
+        with patch("speech_dispatcher.client.send_request") as mock_send:
+            rc = client.main(["--socket", str(self.sock_path), "--text", "   "])
+        self.assertEqual(rc, 0)
+        mock_send.assert_not_called()
+
+    @unittest.skipUnless(
+        Path("/usr/lib/speech-dispatcher-modules/sd_generic").exists(),
+        "sd_generic not installed",
+    )
+    def test_sd_generic_invokes_client_with_japanese_and_quotes(self) -> None:
+        out_wav = Path(self.tmp.name) / "captured.wav"
+        template = (REPO_ROOT / "speech_dispatcher" / "irodori-generic.conf").read_text(
+            encoding="utf-8"
+        )
+        rendered = template.replace("__PYTHON__", sys.executable).replace(
+            "__REPO_ROOT__", str(REPO_ROOT)
+        )
+        rendered = rendered.replace("$PLAY_COMMAND", f"cat > '{out_wav}'")
+        conf_path = Path(self.tmp.name) / "irodori-generic.conf"
+        conf_path.write_text(rendered, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["IRODORI_SPD_SOCKET"] = str(self.sock_path)
+
+        proc = subprocess.Popen(
+            ["/usr/lib/speech-dispatcher-modules/sd_generic", str(conf_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def _read_until(prefix: str) -> list[str]:
+            lines: list[str] = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError(f"EOF waiting for {prefix!r}; got {lines!r}")
+                lines.append(line.strip())
+                if line.startswith(prefix):
+                    return lines
+
+        try:
+            proc.stdin.write("INIT\n")
+            proc.stdin.flush()
+            _read_until("299 OK")
+
+            proc.stdin.write("LIST VOICES\n")
+            proc.stdin.flush()
+            voice_lines = _read_until("200 OK")
+            self.assertTrue(any("default\tja\tFEMALE1" in line for line in voice_lines))
+
+            proc.stdin.write("SET\nlanguage=ja\nrate=50\nvolume=80\nvoice=female2\n.\n")
+            proc.stdin.flush()
+            _read_until("203 OK SETTINGS RECEIVED")
+
+            text = "こんにちは It's $(id) `uname`!"
+            proc.stdin.write(f"SPEAK\n{text}\n.\n")
+            proc.stdin.flush()
+            _read_until("702 END")
+
+            proc.stdin.write("SET\nsynthesis_voice=whisper_female\n.\n")
+            proc.stdin.flush()
+            _read_until("203 OK SETTINGS RECEIVED")
+            proc.stdin.write("SPEAK\nささやきテスト\n.\n")
+            proc.stdin.flush()
+            _read_until("702 END")
+
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        self.assertTrue(out_wav.exists(), "sd_generic did not write captured WAV")
+        self.assertEqual(len(self.engine.calls), 2)
+        call = self.engine.calls[0]
+        self.assertEqual(call["text"], text)
+        self.assertEqual(call["voice"], "calm_female")
+        self.assertEqual(call["rate"], 50.0)
+        self.assertEqual(call["volume"], 80.0)
+        self.assertEqual(call["language"], "ja")
+        self.assertEqual(self.engine.calls[1]["voice"], "whisper_female")
+        with wave.open(str(out_wav), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 16000)
+            self.assertEqual(wf.getnframes(), 160)
+
+    def test_install_script_renders_configs_to_custom_xdg(self) -> None:
+        xdg_dir = Path(self.tmp.name) / "xdg"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(xdg_dir)
+        env["PYTHON_BIN"] = sys.executable
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh"), "--systemd"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori-generic.conf"
+        cfg_json = xdg_dir / "irodori-tts-spd" / "config.json"
+        unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
+        self.assertTrue(mod_conf.exists())
+        self.assertTrue(cfg_json.exists())
+        self.assertTrue((xdg_dir / "irodori-tts-spd" / "voices" / "default.wav").exists())
+        self.assertTrue(unit.exists())
+        self.assertNotIn("__PYTHON__", mod_conf.read_text(encoding="utf-8"))
+        self.assertNotIn("__REPO_ROOT__", mod_conf.read_text(encoding="utf-8"))
+        self.assertNotIn("__PYTHON__", unit.read_text(encoding="utf-8"))
+        self.assertNotIn("__REPO_ROOT__", unit.read_text(encoding="utf-8"))
+        # Running install again must not overwrite an existing config.json.
+        sentinel = '{"hf_checkpoint": "custom/repo", "voices": {"default": {}}}\n'
+        cfg_json.write_text(sentinel, encoding="utf-8")
+        proc2 = subprocess.run(
+            ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
+        self.assertEqual(cfg_json.read_text(encoding="utf-8"), sentinel)
+        self.assertTrue(shutil.which("python3") is not None)
+
+
+if __name__ == "__main__":
+    unittest.main()

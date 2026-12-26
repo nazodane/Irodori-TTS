@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+SPD_DIR="${XDG_CONFIG_HOME}/speech-dispatcher"
+SPD_MODULES_DIR="${SPD_DIR}/modules"
+IRODORI_SPD_DIR="${XDG_CONFIG_HOME}/irodori-tts-spd"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME}/systemd/user"
+
+INSTALL_SYSTEMD=0
+for arg in "$@"; do
+  case "$arg" in
+    --systemd)
+      INSTALL_SYSTEMD=1
+      ;;
+    -h|--help)
+      cat <<EOF
+Usage: $(basename "$0") [--systemd]
+
+Install the Irodori-TTS Speech Dispatcher generic module configuration:
+  - ${SPD_MODULES_DIR}/irodori-generic.conf
+  - ${IRODORI_SPD_DIR}/config.json (created only if missing)
+  - With --systemd: ${SYSTEMD_USER_DIR}/irodori-tts-spd.service
+
+Override the Python interpreter with PYTHON_BIN=/path/to/python.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+escape_sed() {
+  printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'
+}
+
+PYTHON_ESC="$(escape_sed "$PYTHON_BIN")"
+REPO_ESC="$(escape_sed "$REPO_ROOT")"
+
+mkdir -p "$SPD_MODULES_DIR" "$IRODORI_SPD_DIR"
+
+sed \
+  -e "s|__PYTHON__|${PYTHON_ESC}|g" \
+  -e "s|__REPO_ROOT__|${REPO_ESC}|g" \
+  "${SCRIPT_DIR}/irodori-generic.conf" > "${SPD_MODULES_DIR}/irodori-generic.conf"
+echo "Wrote ${SPD_MODULES_DIR}/irodori-generic.conf"
+
+if [[ ! -f "${IRODORI_SPD_DIR}/config.json" ]]; then
+  cp "${SCRIPT_DIR}/config.example.json" "${IRODORI_SPD_DIR}/config.json"
+  echo "Wrote ${IRODORI_SPD_DIR}/config.json"
+else
+  echo "Kept existing ${IRODORI_SPD_DIR}/config.json"
+fi
+
+if [[ -d "${SCRIPT_DIR}/voices" ]]; then
+  mkdir -p "${IRODORI_SPD_DIR}/voices"
+  copied_voices=0
+  for wav in "${SCRIPT_DIR}/voices/"*.wav; do
+    [[ -e "$wav" ]] || continue
+    dest="${IRODORI_SPD_DIR}/voices/$(basename "$wav")"
+    if [[ ! -f "$dest" ]]; then
+      cp "$wav" "$dest"
+      copied_voices=$((copied_voices + 1))
+    fi
+  done
+  echo "Copied ${copied_voices} reference WAV(s) to ${IRODORI_SPD_DIR}/voices"
+fi
+
+if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
+  mkdir -p "$SYSTEMD_USER_DIR"
+  sed \
+    -e "s|__PYTHON__|${PYTHON_ESC}|g" \
+    -e "s|__REPO_ROOT__|${REPO_ESC}|g" \
+    "${SCRIPT_DIR}/irodori-tts-spd.service" > "${SYSTEMD_USER_DIR}/irodori-tts-spd.service"
+  echo "Wrote ${SYSTEMD_USER_DIR}/irodori-tts-spd.service"
+fi
+
+cat <<EOF
+
+Next steps:
+1. Ensure ${SPD_DIR}/speechd.conf exists (copy /etc/speech-dispatcher/speechd.conf if needed)
+   and add:
+
+   AddModule "irodori" "sd_generic" "irodori-generic.conf"
+   LanguageDefaultModule "ja" "irodori"
+   # Or set as the global default:
+   # DefaultModule irodori
+
+2. Start the daemon:
+   ${PYTHON_BIN} ${REPO_ROOT}/speech_dispatcher/server.py --config ${IRODORI_SPD_DIR}/config.json
+EOF
+
+if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
+  cat <<EOF
+   (or via systemd: systemctl --user daemon-reload && systemctl --user enable --now irodori-tts-spd.service)
+EOF
+fi
+
+cat <<EOF
+
+3. Restart Speech Dispatcher and test:
+   spd-say -r 0 -o irodori "こんにちは。Irodori-TTSをSpeech Dispatcherから使っています。"
+EOF

@@ -1,0 +1,160 @@
+# Irodori-TTS の Speech Dispatcher 連携
+
+Speech Dispatcher (`sd_generic`) から Irodori-TTS v5 を使うための常駐デーモンと軽量クライアントです。
+
+## 構成
+
+- `server.py`: モデルをメモリ（GPU/CPU）に常駐させ、Unix ドメインソケットで合成要求を受けるデーモン。Speech Dispatcher のデフォルト `Timeout 5` で出力モジュールが終了してもモデルを再ロードしません。
+- `client.py`: 標準ライブラリのみの軽量クライアント（PyTorch を import しないため高速起動）。`sd_generic` から呼ばれて WAV を標準出力へ流し、`$PLAY_COMMAND` に渡します。
+- `config.py`: 設定読み込み・バリデーション・話速/音量マッピング。
+- `irodori-generic.conf`: `sd_generic` 用テンプレート。
+- `config.example.json`: サーバー設定とボイスプロファイルの例。
+- `irodori-tts-spd.service`: `systemd --user` 用ユニットファイル。
+- `install.sh`: `~/.config/speech-dispatcher/modules/` と `~/.config/irodori-tts-spd/` に設定を配置するスクリプト。
+- `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。
+
+## セットアップ
+
+### 1. 設定ファイルを配置
+
+```bash
+chmod +x speech_dispatcher/install.sh
+./speech_dispatcher/install.sh
+```
+
+`systemd --user` で自動起動したい場合は `--systemd` を付けて実行します。
+
+```bash
+./speech_dispatcher/install.sh --systemd
+```
+
+利用する Python を指定したい場合は `PYTHON_BIN=/path/to/python ./speech_dispatcher/install.sh` を使ってください。
+
+### 2. `~/.config/speech-dispatcher/speechd.conf` を編集
+
+まだファイルがない場合は `/etc/speech-dispatcher/speechd.conf` をコピーします。
+
+```bash
+cp /etc/speech-dispatcher/speechd.conf ~/.config/speech-dispatcher/speechd.conf
+```
+
+以下を追記（またはコメント解除して編集）します。
+
+```text
+AddModule "irodori" "sd_generic" "irodori-generic.conf"
+LanguageDefaultModule "ja" "irodori"
+# 全体を Irodori-TTS にしたい場合:
+# DefaultModule irodori
+```
+
+### 3. デーモンを起動
+
+```bash
+python3 speech_dispatcher/server.py --config ~/.config/irodori-tts-spd/config.json
+```
+
+疎通確認:
+
+```bash
+python3 speech_dispatcher/client.py --ping
+python3 speech_dispatcher/client.py --list-voices
+```
+
+`systemd --user` を使う場合:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now irodori-tts-spd.service
+```
+
+### 4. Speech Dispatcher を再起動してテスト
+
+```bash
+killall speech-dispatcher    # 既存の Speech Dispatcher を終了（未起動なら無視してOK）
+spd-say -O                   # モジュール一覧に irodori が表示されることを確認
+spd-say -o irodori "こんにちは。Speech DispatcherからIrodori-TTSを使っています。"
+```
+
+別のボイスや話速・音量も指定できます:
+
+```bash
+spd-say -o irodori -L                       # 合成ボイス名の一覧を表示
+spd-say -o irodori -t female2 "こちらは落ち着いた女性の声です。"
+spd-say -o irodori -t male2 "こちらは重厚な低音の男性の声です。"
+spd-say -o irodori -y whisper_female "ささやき声で話します。"
+spd-say -o irodori -y news_male "ニュース読み風の男性の声です。"
+spd-say -o irodori -r 40 "少し速めに話します。"
+spd-say -o irodori -i -30 "少し小さめの音量で話します。"
+```
+
+### プリセット一覧
+
+`-t`（`--voice-type`）には各タイプの最後に定義されたプリセットが割り当てられ、`-y`（`--synthesis-voice`）では全プリセットを名前で直接指定できます。
+
+| プリセット名 | `-t` タイプ | 特徴 |
+| --- | --- | --- |
+| `default` | `female1` | 透明感のある明るい標準ヒロイン系 |
+| `calm_female` | `female2` | 優しく包み込む穏やかなお姉さん系 |
+| `bright_female` | `female3` | 弾けるように明るく快活な女性 |
+| `news_female` | `female1` | 知的で華やかなアナウンサー・生徒会長系 |
+| `cool_female` | `female2` | 低めで凛としたクールビューティー系 |
+| `soft_female` | `female2` | 柔らかく儚げな甘めトーン（`<soft>`） |
+| `whisper_female` | `female2` | 甘い息遣いのささやき声（`<whisper>`） |
+| `calm_male` | `male1` | 優しく頼もしい低中音の青年系 |
+| `deep_male` | `male2` | 渋く貫禄のある低音ボイス |
+| `bright_male` | `male3` | 爽やかで勢いのある若手主人公系 |
+| `news_male` | `male1` | 知的で精悍な執事・指揮官系 |
+| `elder_male` | `male2` | 渋みと気品のある師匠・老紳士系 |
+| `boy` | `child_male` | 明るく元気な少年系 |
+| `girl` | `child_female` | 透明感たっぷりの可愛い少女・妹系 |
+
+※既に `~/.config/irodori-tts-spd/config.json` がある状態でプリセットを更新する場合、`install.sh` は既存 `config.json` と既存 `voices/*.wav` を上書きしないため、手動で以下を実行してからデーモンと Speech Dispatcher を再起動してください。
+
+```bash
+cp speech_dispatcher/config.example.json ~/.config/irodori-tts-spd/config.json
+mkdir -p ~/.config/irodori-tts-spd/voices
+cp speech_dispatcher/voices/*.wav ~/.config/irodori-tts-spd/voices/
+```
+
+## パラメータ対応
+
+| Speech Dispatcher | 範囲（既定値） | Irodori-TTS での挙動 |
+| --- | --- | --- |
+| `rate` | `-100..+100` (`0`) | `duration_scale = base * 2^(-rate/100)`（`0.3..3.0` にクランプ） |
+| `volume` | `-100..+100` (`+100`) | 線形ゲイン `(volume + 100) / 200` を PCM_16 出力へ適用（`-100` は無音） |
+| `pitch` | `-100..+100` (`0`) | 互換のため受理しますが、Irodori-TTS では未使用です |
+| `voice` | `AddVoice` で対応付け | `config.json` の `voices` プロファイルを選択 |
+
+## カスタマイズ（`~/.config/irodori-tts-spd/config.json`）
+
+- `voices.<name>.ref_wav`: 参照音声で声を固定します（`voice_caption` とは併用不可）。
+- `voices.<name>.voice_caption`: 声質を文章で指定します。`seed` を固定すると毎回近い声が出やすくなります（完全に同一の話者を固定したい場合は `ref_wav` を推奨）。
+- `voices.<name>.style_caption`: 全体の話し方・雰囲気を指定します。
+- `voices.<name>.text_prefix` / `text_suffix`: 入力が `[` や `<` で始まっていない場合のみ先頭・末尾に付与するタグ（例: `text_prefix: "<whisper>[gentle, breathy]"`, `text_suffix: "</whisper>"`）。
+- `t_schedule_mode`: `"nonuniform"`（既定・24ステップで高速）または `"linear"`（40ステップ）。
+- `low_vram`: VRAM を節約したい場合に `true` にします。
+- `model_precision` / `codec_precision`: 未指定（`null`）なら CUDA 環境では `"fp16"`、CPU では `"fp32"`。
+
+ソケットパスを変更したい場合は環境変数 `IRODORI_SPD_SOCKET`、設定ファイルパスを変更したい場合は `IRODORI_SPD_CONFIG` を指定してください。
+
+## 声の調整・再選定（`tune_voices.py`）
+
+`librosa` / `matplotlib` / `numpy` / `soundfile` が入っている環境で、プリセットの音響チェックや候補の再探索ができます（GPU VRAM が必要なため、必要に応じて `server.py` を一時停止して実行してください）。
+
+```bash
+# 現在のプリセットを別文章で検証してスペクトログラムを保存
+python3 speech_dispatcher/tune_voices.py --audit-only --output-dir outputs/voice_audit
+
+# 指定したプリセットだけ 6 候補ずつ再探索し、最良候補を検証
+python3 speech_dispatcher/tune_voices.py \
+  --voices calm_male deep_male whisper_female \
+  --candidates 6 --output-dir outputs/voice_tune
+
+# 選定結果をそのまま speech_dispatcher/voices/ へ反映
+python3 speech_dispatcher/tune_voices.py --voices deep_male --candidates 8 --apply
+```
+
+## 既存の注意
+
+- 発話が中断された場合（`spd-say -C` やスクリーンリーダーの停止）、再生パイプは `sd_generic` によって停止され、合成待ちキュー内で既に切断されたリクエストはスキップされます。
+- 初回起動時（`warmup: true`）に Triton カーネルや CUDA Graph のコンパイルが走るため数秒〜十数秒かかりますが、2 回目以降の合成は高速です。
