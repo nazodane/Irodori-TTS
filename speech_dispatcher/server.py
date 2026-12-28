@@ -748,6 +748,10 @@ def _handle_streaming_synthesis(
     total_frames = 0
     chunk: PcmChunk | None = first
     try:
+        # A player consumes audio in real time, so sending a long chunk can block on
+        # backpressure for the chunk's full playback duration. The request-read timeout
+        # must not abort an active stream; disconnect detection still uses select().
+        conn.settimeout(None)
         # Wait for the first chunk before announcing a stream: validation errors still
         # arrive as a normal {"ok": false} header that old clients understand.
         _send_json_line(
@@ -779,7 +783,7 @@ def _handle_streaming_synthesis(
                 "duration": round(total_frames / float(sample_rate), 4),
             },
         )
-    except BrokenPipeError:
+    except (BrokenPipeError, ConnectionResetError):
         raise
     except Exception as exc:
         print(
@@ -892,7 +896,7 @@ class _RequestHandler(socketserver.BaseRequestHandler):
             )
             if wav_bytes:
                 conn.sendall(wav_bytes)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
             print(f"[irodori-spd] Error handling request: {exc}", file=sys.stderr, flush=True)

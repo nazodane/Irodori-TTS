@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -1177,6 +1178,68 @@ class SocketProtocolTests(unittest.TestCase):
             self.assertEqual(len(data), 44 + 10 + 70)
         finally:
             gate.set()
+            stream_server.shutdown()
+            stream_server.server_close()
+            server_thread.join(timeout=2)
+
+    def test_streaming_send_survives_backpressure_beyond_request_timeout(self) -> None:
+        class _LargeStreamEngine:
+            sample_rate = 44100
+
+            def iter_pcm_chunks(self, **_kwargs: Any):
+                yield server.PcmChunk(
+                    pcm=b"\x00\x00" * 600_000,
+                    sample_rate=44100,
+                    channels=1,
+                    paragraph=0,
+                    duration=600_000 / 44100,
+                    pause_seconds=0.0,
+                )
+
+        sock_path = Path(self.tmp.name) / "backpressure.sock"
+        stream_server = server._UnixServer(
+            str(sock_path),
+            server._RequestHandler,
+            _LargeStreamEngine(),  # type: ignore[arg-type]
+        )
+        server_thread = threading.Thread(target=stream_server.serve_forever, daemon=True)
+        server_thread.start()
+
+        class _SlowSink:
+            def __init__(self) -> None:
+                self.data = bytearray()
+                self._slept = False
+                self.writes = 0
+
+            def write(self, data: bytes) -> int:
+                if not self._slept:
+                    self._slept = True
+                    # Stall the reader so the server's send buffer fills and sendall
+                    # would exceed the request-read timeout without the fix.
+                    time.sleep(0.3)
+                self.data.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        sink = _SlowSink()
+        try:
+            with patch.object(server, "CLIENT_IO_TIMEOUT", 0.05):
+                done = client.stream_request(
+                    sock_path,
+                    {
+                        "cmd": "synthesize",
+                        "text": "long",
+                        "voice": "default",
+                        "stream": True,
+                    },
+                    timeout=5.0,
+                    sink=sink,
+                )
+            self.assertEqual(done["type"], "done")
+            self.assertEqual(len(sink.data), 44 + 1_200_000)
+        finally:
             stream_server.shutdown()
             stream_server.server_close()
             server_thread.join(timeout=2)
