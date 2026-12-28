@@ -175,6 +175,8 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 
 「サービス管理」を開くと、`speech-dispatcher.service` と `irodori-tts-spd.service` の状態（稼働中・停止・失敗・未インストールなど）を確認し、開始・停止・再起動できます。操作は `systemctl --user` で行い、Speech Dispatcher の停止時はソケット経由の自動再起動を防ぐため `speech-dispatcher.socket` も停止します。Speech Dispatcher を開始・再起動した後はアプリが自動的に再接続します。`irodori-tts-spd.service` は `install.sh --systemd` で配置したユニットが対象で、未配置の場合は「未インストール」と表示されます。systemd のユーザーインスタンスに接続できない環境では状態取得エラーを表示します。
 
+各サービスの「ログを表示」を押すと、`journalctl --user --unit <unit> --lines 200 --no-pager --output=short-iso --reverse` で取得した直近 200 行のログを新しい順に表示します。ログは「ログ更新」で再取得でき、「閉じる」または「ログを隠す」で折りたためます。サービス操作後、ログ欄を開いている場合は自動でログを再取得します。`journalctl` がない環境やユーザージャーナルを読めない環境では、ログ欄にエラーを表示します。
+
 ## パラメータ対応
 
 | Speech Dispatcher | 範囲（既定値） | Irodori-TTS での挙動 |

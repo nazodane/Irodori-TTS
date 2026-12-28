@@ -1019,6 +1019,57 @@ class ReaderAppHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "systemctl が見つかりません"):
             reader_app.query_service_status("speech-dispatcher.service", runner=missing_runner)
 
+    def test_service_logs_query_uses_journalctl_and_reports_errors(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def runner(command: list[str], **kwargs: Any):
+            calls.append((command, kwargs))
+            return SimpleNamespace(
+                returncode=0,
+                stdout="2026-12-28T14:00:00+0900 host app[1]: started\n"
+                "2026-12-28T14:00:01+0900 host app[1]: ready\n",
+                stderr="",
+            )
+
+        logs = reader_app.query_service_logs("speech-dispatcher.service", lines=50, runner=runner)
+        self.assertEqual(
+            logs,
+            "2026-12-28T14:00:00+0900 host app[1]: started\n"
+            "2026-12-28T14:00:01+0900 host app[1]: ready",
+        )
+        command, kwargs = calls[0]
+        self.assertEqual(
+            command,
+            [
+                "journalctl",
+                "--user",
+                "--unit",
+                "speech-dispatcher.service",
+                "--lines",
+                "50",
+                "--no-pager",
+                "--output=short-iso",
+                "--reverse",
+            ],
+        )
+        self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+        self.assertEqual(kwargs["env"]["SYSTEMD_COLORS"], "0")
+        with self.assertRaisesRegex(ValueError, "lines"):
+            reader_app.query_service_logs("irodori-tts-spd.service", lines=0, runner=runner)
+
+        def failing_runner(command: list[str], **kwargs: Any):
+            del command, kwargs
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="No journal files were found.",
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "No journal files were found"):
+            reader_app.query_service_logs("irodori-tts-spd.service", runner=failing_runner)
+
     def test_reader_state_path_respects_environment(self) -> None:
         from speech_dispatcher import app as reader_app
 

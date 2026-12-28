@@ -51,6 +51,7 @@ DEFAULT_LANGUAGES = ("ja", "en")
 SPEECH_DISPATCHER_SERVICE_UNIT = "speech-dispatcher.service"
 SPEECH_DISPATCHER_SOCKET_UNIT = "speech-dispatcher.socket"
 IRODORI_SERVICE_UNIT = "irodori-tts-spd.service"
+SERVICE_LOG_LINES = 200
 READER_STATE_FILENAME = "reader-state.json"
 READER_STATE_KEYS = frozenset(
     {
@@ -342,18 +343,21 @@ def describe_service_status(status: ServiceStatus) -> str:
     return text
 
 
-def _run_systemctl_user(
-    args: Sequence[str],
+def _run_command(
+    command: Sequence[str],
     *,
     runner: Callable[..., Any],
     timeout: float,
+    env_updates: dict[str, str] | None = None,
 ) -> str:
-    command = ["systemctl", "--user", *args]
+    argv = list(command)
     env = os.environ.copy()
     env["LC_ALL"] = "C"
+    if env_updates:
+        env.update(env_updates)
     try:
         proc = runner(
-            command,
+            argv,
             capture_output=True,
             text=True,
             check=False,
@@ -361,19 +365,35 @@ def _run_systemctl_user(
             timeout=timeout,
         )
     except FileNotFoundError as exc:
-        raise RuntimeError(
-            "systemctl が見つかりません。systemd が利用可能か確認してください。"
-        ) from exc
+        hint = (
+            "systemd が利用可能か確認してください。"
+            if argv[0] == "systemctl"
+            else "systemd の journal が利用可能か確認してください。"
+        )
+        raise RuntimeError(f"{argv[0]} が見つかりません。{hint}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"systemctl --user がタイムアウトしました: {' '.join(args)}") from exc
+        raise RuntimeError(f"{argv[0]} がタイムアウトしました: {' '.join(argv[1:])}") from exc
     except OSError as exc:
-        raise RuntimeError(f"systemctl を実行できません: {exc}") from exc
+        raise RuntimeError(f"{argv[0]} を実行できません: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         if not detail:
             detail = f"終了コード {proc.returncode}"
         raise RuntimeError(detail)
-    return str(proc.stdout or "").strip()
+    return str(proc.stdout or "").rstrip("\n")
+
+
+def _run_systemctl_user(
+    args: Sequence[str],
+    *,
+    runner: Callable[..., Any],
+    timeout: float,
+) -> str:
+    return _run_command(
+        ["systemctl", "--user", *args],
+        runner=runner,
+        timeout=timeout,
+    )
 
 
 def query_service_status(
@@ -425,6 +445,34 @@ def run_service_action(
         [action, *units],
         runner=runner or subprocess.run,
         timeout=timeout,
+    )
+
+
+def query_service_logs(
+    unit: str,
+    *,
+    lines: int = SERVICE_LOG_LINES,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+) -> str:
+    """Read the most recent user-journal entries for one unit, newest first."""
+    if isinstance(lines, bool) or not isinstance(lines, int) or lines <= 0:
+        raise ValueError(f"lines must be a positive integer, got {lines!r}")
+    return _run_command(
+        [
+            "journalctl",
+            "--user",
+            "--unit",
+            unit,
+            "--lines",
+            str(lines),
+            "--no-pager",
+            "--output=short-iso",
+            "--reverse",
+        ],
+        runner=runner or subprocess.run,
+        timeout=timeout,
+        env_updates={"SYSTEMD_COLORS": "0"},
     )
 
 
@@ -493,6 +541,7 @@ class ReaderWindow(_WindowBase):
         self._closing = False
         self._connected = False
         self._service_busy: set[str] = set()
+        self._service_log_busy: set[str] = set()
         self._service_status: dict[str, ServiceStatus] = {}
         self._service_widgets: dict[str, dict[str, Any]] = {}
 
@@ -703,6 +752,11 @@ class ReaderWindow(_WindowBase):
             title.add_css_class("heading")
             title.set_hexpand(True)
             header.append(title)
+            log_button = Gtk.Button(label="ログを表示")
+            log_button.connect(
+                "clicked", lambda _button, item=service: self.on_service_log_toggle(item)
+            )
+            header.append(log_button)
             refresh_button = Gtk.Button(label="↻ 状態更新")
             refresh_button.connect(
                 "clicked", lambda _button, item=service: self.refresh_service(item)
@@ -726,9 +780,44 @@ class ReaderWindow(_WindowBase):
                 buttons.append(button)
                 action_buttons[action] = button
 
+            log_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            log_box.set_visible(False)
+            log_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            log_box.append(log_header)
+            log_title = Gtk.Label(label=f"ログ (直近 {SERVICE_LOG_LINES} 行・新しい順)", xalign=0)
+            log_title.set_hexpand(True)
+            log_header.append(log_title)
+            log_refresh_button = Gtk.Button(label="ログ更新")
+            log_refresh_button.connect(
+                "clicked", lambda _button, item=service: self.refresh_service_logs(item)
+            )
+            log_header.append(log_refresh_button)
+            log_close_button = Gtk.Button(label="閉じる")
+            log_close_button.connect(
+                "clicked", lambda _button, item=service: self.close_service_log(item)
+            )
+            log_header.append(log_close_button)
+
+            log_view = Gtk.TextView()
+            log_view.set_editable(False)
+            log_view.set_cursor_visible(False)
+            log_view.add_css_class("monospace")
+            log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            log_scroll = Gtk.ScrolledWindow()
+            log_scroll.set_min_content_height(150)
+            log_scroll.set_hexpand(True)
+            log_scroll.set_child(log_view)
+            log_box.append(log_scroll)
+            group.append(log_box)
+
             self._service_widgets[service.unit] = {
                 "status": status_label,
                 "refresh": refresh_button,
+                "log_button": log_button,
+                "log_box": log_box,
+                "log_refresh": log_refresh_button,
+                "log_close": log_close_button,
+                "log_view": log_view,
                 **action_buttons,
             }
 
@@ -736,9 +825,8 @@ class ReaderWindow(_WindowBase):
         widgets = self._service_widgets.get(service.unit)
         if widgets is None:
             return
-        for name, widget in widgets.items():
-            if name != "status":
-                widget.set_sensitive(enabled)
+        for name in ("refresh", "start", "stop", "restart", "log_button"):
+            widgets[name].set_sensitive(enabled)
 
     def refresh_services(self) -> None:
         for service in MANAGED_SERVICES:
@@ -811,6 +899,7 @@ class ReaderWindow(_WindowBase):
         if widgets is None:
             return False
         widgets["refresh"].set_sensitive(True)
+        widgets["log_button"].set_sensitive(True)
         if status is not None:
             self._service_status[service.unit] = status
             widgets["status"].set_text(describe_service_status(status))
@@ -850,6 +939,73 @@ class ReaderWindow(_WindowBase):
             self._set_status(
                 f"{service.label} の状態取得に失敗しました: {status_error}", append=True
             )
+        if widgets["log_box"].get_visible():
+            self.refresh_service_logs(service)
+        return False
+
+    def on_service_log_toggle(self, service: ManagedService) -> None:
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return
+        show_logs = not widgets["log_box"].get_visible()
+        widgets["log_box"].set_visible(show_logs)
+        widgets["log_button"].set_label("ログを隠す" if show_logs else "ログを表示")
+        if show_logs:
+            self.refresh_service_logs(service)
+
+    def close_service_log(self, service: ManagedService) -> None:
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return
+        widgets["log_box"].set_visible(False)
+        widgets["log_button"].set_label("ログを表示")
+
+    def refresh_service_logs(self, service: ManagedService) -> None:
+        if self._closing or service.unit in self._service_log_busy:
+            return
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return
+        self._service_log_busy.add(service.unit)
+        widgets["log_refresh"].set_sensitive(False)
+        widgets["log_view"].get_buffer().set_text("ログを読み込んでいます…")
+        thread = threading.Thread(
+            target=self._service_log_worker,
+            args=(service,),
+            name=f"speech-service-logs-{service.unit}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _service_log_worker(self, service: ManagedService) -> None:
+        logs: str | None = None
+        error: str | None = None
+        try:
+            logs = query_service_logs(service.unit)
+        except Exception as exc:
+            error = str(exc)
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._service_log_done, service, logs, error)
+
+    def _service_log_done(
+        self,
+        service: ManagedService,
+        logs: str | None,
+        error: str | None,
+    ) -> bool:
+        if self._closing:
+            return False
+        self._service_log_busy.discard(service.unit)
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return False
+        widgets["log_refresh"].set_sensitive(True)
+        if error is not None:
+            widgets["log_view"].get_buffer().set_text(f"ログ取得エラー: {error}")
+            self._set_status(f"{service.label} のログ取得に失敗しました: {error}")
+            return False
+        text = (logs or "").strip("\n")
+        widgets["log_view"].get_buffer().set_text(text if text else "(ログはありません)")
         return False
 
     def _install_shortcuts(self) -> None:
