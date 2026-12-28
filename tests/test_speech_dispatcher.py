@@ -1070,6 +1070,287 @@ class ReaderAppHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No journal files were found"):
             reader_app.query_service_logs("irodori-tts-spd.service", runner=failing_runner)
 
+    def test_dispatcher_session_queries_server_without_gtk(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        created: list[Any] = []
+
+        class _FakeClient:
+            def __init__(self, name: str, *, address: Any, autospawn: Any) -> None:
+                self.name = name
+                self.address = address
+                self.autospawn = autospawn
+                self.calls: list[tuple[Any, ...]] = []
+                self.closed = False
+                created.append(self)
+
+            def list_output_modules(self) -> list[str]:
+                return ["espeak-ng", "irodori"]
+
+            def get_output_module(self) -> str:
+                return "irodori"
+
+            def set_output_module(self, module: str) -> None:
+                self.calls.append(("set_output_module", module))
+
+            def get_rate(self) -> str:
+                return "25"
+
+            def get_pitch(self) -> str:
+                return "-150"
+
+            def get_volume(self) -> str:
+                return "80"
+
+            def get_punctuation(self) -> str:
+                return "all"
+
+            def list_synthesis_voices(
+                self, language: str | None = None
+            ) -> list[tuple[str, str, str]]:
+                self.calls.append(("list_synthesis_voices", language))
+                return [
+                    ("default", "ja", "FEMALE1"),
+                    ("default", "ja", "FEMALE1"),
+                    ("calm_female", "ja", "FEMALE2"),
+                    ("news_male", "en", "MALE1"),
+                ]
+
+            def get_language(self) -> str:
+                return "ja"
+
+            def set_language(self, language: str) -> None:
+                self.calls.append(("set_language", language))
+
+            def close(self) -> None:
+                self.closed = True
+
+        session = reader_app.connect_dispatcher_session(
+            speechd_module=SimpleNamespace(SSIPClient=_FakeClient),
+            client_name="reader",
+            address="unix:/tmp/speechd.sock",
+            autospawn=False,
+            preferred_module="irodori",
+            preferred_language="ja",
+            pending_voice="calm_female",
+            load_rate=True,
+            load_pitch=True,
+            load_volume=True,
+            load_punctuation=True,
+        )
+        client = created[0]
+        self.assertEqual(
+            (client.name, client.address, client.autospawn),
+            (
+                "reader",
+                "unix:/tmp/speechd.sock",
+                False,
+            ),
+        )
+        self.assertEqual(session.modules, ["espeak-ng", "irodori"])
+        self.assertEqual(session.selected_module, "irodori")
+        self.assertEqual(session.warnings, [])
+        self.assertEqual(
+            (
+                session.initial_rate,
+                session.initial_pitch,
+                session.initial_volume,
+                session.initial_punctuation,
+            ),
+            (25, -100, 80, 1),
+        )
+        self.assertEqual(session.languages, ["ja", "en"])
+        self.assertEqual(session.target_language, "ja")
+        self.assertEqual(
+            session.voices,
+            [
+                ("default", "ja", "FEMALE1"),
+                ("calm_female", "ja", "FEMALE2"),
+                ("news_male", "en", "MALE1"),
+            ],
+        )
+        self.assertEqual(session.selected_voice_index, 2)
+        self.assertIn(("set_output_module", "irodori"), client.calls)
+        self.assertIn(("set_language", "ja"), client.calls)
+        self.assertIn(("list_synthesis_voices", "ja"), client.calls)
+        self.assertFalse(client.closed)
+
+        fallback = reader_app.connect_dispatcher_session(
+            speechd_module=SimpleNamespace(SSIPClient=_FakeClient),
+            client_name="reader",
+            address=None,
+            autospawn=None,
+            preferred_module="missing",
+            preferred_language="fr",
+            pending_voice=None,
+            load_rate=False,
+            load_pitch=False,
+            load_volume=False,
+            load_punctuation=False,
+        )
+        self.assertEqual(fallback.selected_module, "irodori")
+        self.assertEqual(
+            fallback.warnings,
+            ["指定された出力モジュール 'missing' が見つかりません。"],
+        )
+        self.assertEqual(fallback.languages, ["fr", "ja", "en"])
+        self.assertEqual(fallback.target_language, "fr")
+        self.assertIsNone(fallback.initial_rate)
+        self.assertIsNone(fallback.initial_punctuation)
+
+    def test_dispatcher_session_closes_client_on_failure(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        clients: list[Any] = []
+
+        class _FailingClient:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.closed = False
+                clients.append(self)
+
+            def list_output_modules(self) -> list[str]:
+                raise RuntimeError("server unavailable")
+
+            def close(self) -> None:
+                self.closed = True
+
+        with self.assertRaisesRegex(RuntimeError, "server unavailable"):
+            reader_app.connect_dispatcher_session(
+                speechd_module=SimpleNamespace(SSIPClient=_FailingClient),
+                client_name="reader",
+                address=None,
+                autospawn=False,
+                preferred_module=None,
+                preferred_language=None,
+                pending_voice=None,
+                load_rate=False,
+                load_pitch=False,
+                load_volume=False,
+                load_punctuation=False,
+            )
+        self.assertTrue(clients[0].closed)
+
+    def test_connect_worker_retries_and_posts_result_to_main_loop(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        attempts: list[dict[str, Any]] = []
+        session = reader_app.DispatcherSession(
+            client=SimpleNamespace(close=lambda: None),
+            modules=["irodori"],
+            selected_module="irodori",
+            warnings=[],
+            initial_rate=None,
+            initial_pitch=None,
+            initial_volume=None,
+            initial_punctuation=None,
+            languages=["ja"],
+            target_language="ja",
+            voices=[],
+            selected_voice_index=0,
+        )
+
+        def fake_connect(**kwargs: Any) -> Any:
+            attempts.append(kwargs)
+            if len(attempts) < 3:
+                raise RuntimeError("not ready")
+            return session
+
+        idle_calls: list[tuple[Any, ...]] = []
+        owner = SimpleNamespace(
+            _closing=False,
+            _connect_generation=7,
+            _connect_done=lambda *args: True,
+        )
+        fake_glib = SimpleNamespace(
+            idle_add=lambda callback, *args: idle_calls.append((callback, *args))
+        )
+        request = {"autospawn": False, "client_name": "reader"}
+        with (
+            patch.object(reader_app, "connect_dispatcher_session", side_effect=fake_connect),
+            patch.object(reader_app, "GLib", fake_glib),
+        ):
+            reader_app.ReaderWindow._connect_worker(owner, 7, request, 1.0)
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(all(attempt == request for attempt in attempts))
+        self.assertEqual(len(idle_calls), 1)
+        self.assertEqual(idle_calls[0][1:], (7, session, None))
+
+    def test_connect_worker_stops_retrying_when_cancelled(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        attempts = 0
+        owner = SimpleNamespace(
+            _closing=False,
+            _connect_generation=3,
+            _connect_done=lambda *args: True,
+        )
+
+        def fake_connect(**_kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            owner._connect_generation = 4
+            raise RuntimeError("not ready")
+
+        idle_calls: list[tuple[Any, ...]] = []
+        fake_glib = SimpleNamespace(
+            idle_add=lambda callback, *args: idle_calls.append((callback, *args))
+        )
+        with (
+            patch.object(reader_app, "connect_dispatcher_session", side_effect=fake_connect),
+            patch.object(reader_app, "GLib", fake_glib),
+        ):
+            reader_app.ReaderWindow._connect_worker(owner, 3, {}, 5.0)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(idle_calls, [])
+
+    def test_service_start_reconnects_in_background_without_autospawn(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        class _Widget:
+            def __init__(self) -> None:
+                self.sensitive = True
+                self.text = ""
+                self.tooltip = ""
+
+            def set_sensitive(self, value: bool) -> None:
+                self.sensitive = value
+
+            def set_text(self, value: str) -> None:
+                self.text = value
+
+            def set_tooltip_text(self, value: str) -> None:
+                self.tooltip = value
+
+            def get_visible(self) -> bool:
+                return False
+
+        unit = reader_app.SPEECH_DISPATCHER_SERVICE.unit
+        widgets = {
+            name: _Widget()
+            for name in ("refresh", "log_button", "start", "stop", "restart", "log_box", "status")
+        }
+        reconnect_calls: list[dict[str, Any]] = []
+        statuses: list[str] = []
+        owner = SimpleNamespace(
+            _closing=False,
+            _service_busy={unit},
+            _service_widgets={unit: widgets},
+            _service_status={},
+            _set_status=statuses.append,
+            connect_dispatcher=lambda **kwargs: reconnect_calls.append(kwargs),
+        )
+        status = reader_app.ServiceStatus(unit, "loaded", "active", "running", "enabled")
+        result = reader_app.ReaderWindow._service_task_done(
+            owner, reader_app.SPEECH_DISPATCHER_SERVICE, "start", status, None, None
+        )
+        self.assertFalse(result)
+        self.assertEqual(owner._service_busy, set())
+        self.assertEqual(
+            reconnect_calls,
+            [{"force": True, "autospawn": False, "retry_seconds": 5.0}],
+        )
+        self.assertEqual(statuses, [])
+
     def test_reader_state_path_respects_environment(self) -> None:
         from speech_dispatcher import app as reader_app
 
