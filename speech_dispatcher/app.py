@@ -491,7 +491,7 @@ def _ssip_range(value: str) -> int:
 class ReaderWindow(_WindowBase):
     def __init__(self, app: Any, options: argparse.Namespace | None = None) -> None:
         super().__init__(application=app, title=APP_TITLE)
-        self.set_default_size(780, 700)
+        self.set_default_size(1200, 700)
 
         options = options or argparse.Namespace()
         self.client_name = getattr(options, "client_name", None) or DEFAULT_CLIENT_NAME
@@ -545,22 +545,17 @@ class ReaderWindow(_WindowBase):
         self._service_status: dict[str, ServiceStatus] = {}
         self._service_widgets: dict[str, dict[str, Any]] = {}
 
-        # Keep the window within the monitor work area: expanding the service/log
-        # section (or opening logs on small displays) scrolls the page instead of
-        # forcing the window taller than the screen.
-        self.main_scroll = Gtk.ScrolledWindow()
-        self.main_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.main_scroll.set_hexpand(True)
-        self.main_scroll.set_vexpand(True)
-        self.set_child(self.main_scroll)
+        window_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        window_box.set_margin_top(18)
+        window_box.set_margin_bottom(18)
+        window_box.set_margin_start(18)
+        window_box.set_margin_end(18)
+        self.set_child(window_box)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        root.set_margin_top(18)
-        root.set_margin_bottom(18)
-        root.set_margin_start(18)
-        root.set_margin_end(18)
-        self.main_content = root
-        self.main_scroll.set_child(root)
+        root.set_hexpand(True)
+        root.set_vexpand(True)
+        window_box.append(root)
 
         title = Gtk.Label(label=APP_TITLE)
         title.add_css_class("title-2")
@@ -665,11 +660,6 @@ class ReaderWindow(_WindowBase):
         self.cancel_button = self._add_button(actions, "⏹ すべて停止", self.on_cancel)
         self.refresh_button = self._add_button(actions, "↻ 再接続・再取得", self.on_refresh)
 
-        self.service_expander = Gtk.Expander(label="サービス管理")
-        self.service_expander.set_expanded(False)
-        root.append(self.service_expander)
-        self._build_service_controls(self.service_expander)
-
         self.count_label = Gtk.Label(label="")
         self.count_label.set_xalign(0)
         root.append(self.count_label)
@@ -679,6 +669,28 @@ class ReaderWindow(_WindowBase):
         self.status.set_wrap(True)
         self.status.set_selectable(True)
         root.append(self.status)
+
+        window_box.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        service_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        service_panel.set_size_request(380, -1)
+        window_box.append(service_panel)
+
+        service_heading = Gtk.Label(label="サービス管理")
+        service_heading.add_css_class("heading")
+        service_heading.set_xalign(0)
+        service_panel.append(service_heading)
+
+        # The service/log sidebar scrolls independently; the main reader column
+        # stays fixed and never gains a page scrollbar.
+        self.service_scroll = Gtk.ScrolledWindow()
+        self.service_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.service_scroll.set_hexpand(True)
+        self.service_scroll.set_vexpand(True)
+        service_panel.append(self.service_scroll)
+        service_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.service_content = service_content
+        self.service_scroll.set_child(service_content)
+        self._build_service_controls(service_content)
 
         self.on_text_changed(self.text_view.get_buffer())
         self._set_connected(False)
@@ -746,19 +758,16 @@ class ReaderWindow(_WindowBase):
         box.append(button)
         return button
 
-    def _build_service_controls(self, expander: Any) -> None:
-        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        container.set_margin_top(8)
-        expander.set_child(container)
+    def _build_service_controls(self, container: Any) -> None:
         for index, service in enumerate(MANAGED_SERVICES):
             if index:
                 container.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
             group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             container.append(group)
 
-            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             group.append(header)
-            title = Gtk.Label(label=f"{service.label} ({service.unit})", xalign=0)
+            title = Gtk.Label(label=service.label, xalign=0)
             title.add_css_class("heading")
             title.set_hexpand(True)
             header.append(title)
@@ -767,11 +776,17 @@ class ReaderWindow(_WindowBase):
                 "clicked", lambda _button, item=service: self.on_service_log_toggle(item)
             )
             header.append(log_button)
-            refresh_button = Gtk.Button(label="↻ 状態更新")
+            refresh_button = Gtk.Button(label="↻ 更新")
             refresh_button.connect(
                 "clicked", lambda _button, item=service: self.refresh_service(item)
             )
             header.append(refresh_button)
+
+            unit_label = Gtk.Label(label=service.unit, xalign=0)
+            unit_label.add_css_class("dim-label")
+            unit_label.set_wrap(True)
+            unit_label.set_selectable(True)
+            group.append(unit_label)
 
             status_label = Gtk.Label(label="状態を確認中…", xalign=0)
             status_label.set_wrap(True)
@@ -794,7 +809,7 @@ class ReaderWindow(_WindowBase):
             log_box.set_visible(False)
             log_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             log_box.append(log_header)
-            log_title = Gtk.Label(label=f"ログ (直近 {SERVICE_LOG_LINES} 行・新しい順)", xalign=0)
+            log_title = Gtk.Label(label=f"ログ (直近 {SERVICE_LOG_LINES} 行)", xalign=0)
             log_title.set_hexpand(True)
             log_header.append(log_title)
             log_refresh_button = Gtk.Button(label="ログ更新")
@@ -971,10 +986,10 @@ class ReaderWindow(_WindowBase):
         widgets = self._service_widgets.get(service.unit)
         if widgets is None or not widgets["log_box"].get_visible():
             return False
-        ok, bounds = widgets["log_box"].compute_bounds(self.main_content)
+        ok, bounds = widgets["log_box"].compute_bounds(self.service_content)
         if not ok:
             return False
-        adjustment = self.main_scroll.get_vadjustment()
+        adjustment = self.service_scroll.get_vadjustment()
         target_bottom = bounds.get_y() + bounds.get_height()
         visible_bottom = adjustment.get_value() + adjustment.get_page_size()
         if target_bottom > visible_bottom:
