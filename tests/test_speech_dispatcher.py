@@ -979,6 +979,8 @@ class ReaderAppHelperTests(unittest.TestCase):
         reader_app.run_service_action("start", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner)
         reader_app.run_service_action("stop", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner)
         reader_app.run_service_action("restart", reader_app.IRODORI_SERVICE, runner=runner)
+        reader_app.run_service_action("enable", reader_app.IRODORI_SERVICE, runner=runner)
+        reader_app.run_service_action("disable", reader_app.IRODORI_SERVICE, runner=runner)
         self.assertEqual(
             commands,
             [
@@ -991,10 +993,12 @@ class ReaderAppHelperTests(unittest.TestCase):
                     "speech-dispatcher.socket",
                 ],
                 ["systemctl", "--user", "restart", "irodori-tts-spd.service"],
+                ["systemctl", "--user", "enable", "irodori-tts-spd.service"],
+                ["systemctl", "--user", "disable", "irodori-tts-spd.service"],
             ],
         )
         with self.assertRaisesRegex(ValueError, "Unknown service action"):
-            reader_app.run_service_action("enable", reader_app.IRODORI_SERVICE, runner=runner)
+            reader_app.run_service_action("bogus", reader_app.IRODORI_SERVICE, runner=runner)
 
     def test_service_action_reports_systemctl_errors(self) -> None:
         from speech_dispatcher import app as reader_app
@@ -1018,6 +1022,109 @@ class ReaderAppHelperTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "systemctl が見つかりません"):
             reader_app.query_service_status("speech-dispatcher.service", runner=missing_runner)
+
+    def test_setup_action_runs_installer_and_reloads_systemd(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        script = REPO_ROOT / "speech_dispatcher" / "install.sh"
+        commands: list[list[str]] = []
+        envs: list[dict[str, str]] = []
+
+        def runner(command: list[str], **kwargs: Any):
+            commands.append(command)
+            envs.append(kwargs["env"])
+            return SimpleNamespace(returncode=0, stdout="done\n", stderr="")
+
+        for action, expected in (
+            ("install", ["bash", str(script), "--systemd"]),
+            ("reset", ["bash", str(script), "--systemd", "--reset"]),
+            ("uninstall", ["bash", str(script), "--uninstall"]),
+        ):
+            with self.subTest(action=action):
+                output = reader_app.run_setup_action(
+                    action,
+                    runner=runner,
+                    script_path=script,
+                    python_bin="/opt/test-python",
+                )
+                self.assertEqual(output, "done")
+                self.assertEqual(commands[-2], expected)
+                self.assertEqual(commands[-1], ["systemctl", "--user", "daemon-reload"])
+                self.assertEqual(envs[-2]["PYTHON_BIN"], "/opt/test-python")
+                self.assertEqual(envs[-2]["LC_ALL"], "C")
+
+        with self.assertRaisesRegex(ValueError, "Unknown setup action"):
+            reader_app.run_setup_action("bogus", runner=runner, script_path=script)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "インストールスクリプト"):
+                reader_app.run_setup_action(
+                    "install", runner=runner, script_path=Path(tmp) / "missing.sh"
+                )
+
+        def fail_reload(command: list[str], **kwargs: Any):
+            if command[0] == "systemctl":
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="Failed to reload daemon",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with self.assertRaisesRegex(RuntimeError, "Failed to reload daemon"):
+            reader_app.run_setup_action("install", runner=fail_reload, script_path=script)
+
+    def test_setup_task_done_updates_status_and_refreshes_services(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        class _Label:
+            def __init__(self) -> None:
+                self.text = ""
+                self.visible = False
+                self.tooltip: str | None = None
+
+            def set_text(self, text: str) -> None:
+                self.text = text
+
+            def set_visible(self, visible: bool) -> None:
+                self.visible = visible
+
+            def set_tooltip_text(self, text: str | None) -> None:
+                self.tooltip = text
+
+        statuses: list[str] = []
+        refreshed: list[str] = []
+        setup_status = _Label()
+        owner = SimpleNamespace(
+            _closing=False,
+            _setup_busy=True,
+            _setup_widgets={"status": setup_status, "buttons": {}},
+            _set_setup_buttons_sensitive=lambda enabled: refreshed.append(f"buttons={enabled}"),
+            _set_setup_status=lambda text: (
+                setup_status.set_text(text),
+                setup_status.set_visible(bool(text)),
+            ),
+            _set_status=statuses.append,
+            refresh_services=lambda: refreshed.append("refresh"),
+        )
+        result = reader_app.ReaderWindow._setup_task_done(
+            owner, "reset", "Restored defaults\n", None
+        )
+        self.assertFalse(result)
+        self.assertFalse(owner._setup_busy)
+        self.assertEqual(refreshed, ["buttons=True", "refresh"])
+        self.assertIn("標準設定へ戻しました", setup_status.text)
+        self.assertEqual(statuses, [setup_status.text])
+        self.assertEqual(setup_status.tooltip, "Restored defaults")
+
+        statuses.clear()
+        refreshed.clear()
+        owner._setup_busy = True
+        result = reader_app.ReaderWindow._setup_task_done(
+            owner, "install", None, "permission denied"
+        )
+        self.assertFalse(result)
+        self.assertEqual(refreshed, ["buttons=True"])
+        self.assertIn("インストールに失敗しました: permission denied", statuses[0])
 
     def test_service_logs_query_uses_journalctl_and_reports_errors(self) -> None:
         from speech_dispatcher import app as reader_app
@@ -1909,6 +2016,46 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(dest.read_bytes(), source.read_bytes())
 
+    def test_install_script_reset_restores_bundled_defaults(self) -> None:
+        xdg_dir = Path(self.tmp.name) / "xdg-reset"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(xdg_dir)
+        env["PYTHON_BIN"] = sys.executable
+        install = ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")]
+        proc = subprocess.run(
+            [*install, "--systemd"], env=env, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori-generic.conf"
+        cfg_json = xdg_dir / "irodori-tts-spd" / "config.json"
+        unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
+        voice = xdg_dir / "irodori-tts-spd" / "voices" / "default.wav"
+        cfg_json.write_text('{"custom": true}\n', encoding="utf-8")
+        mod_conf.write_text("stale module\n", encoding="utf-8")
+        unit.write_text("stale unit\n", encoding="utf-8")
+        voice.write_bytes(b"stale voice")
+
+        proc = subprocess.run(
+            [*install, "--systemd", "--reset"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(
+            cfg_json.read_bytes(),
+            (REPO_ROOT / "speech_dispatcher" / "config.example.json").read_bytes(),
+        )
+        self.assertEqual(
+            voice.read_bytes(),
+            (REPO_ROOT / "speech_dispatcher" / "voices" / "default.wav").read_bytes(),
+        )
+        self.assertNotIn("__PYTHON__", mod_conf.read_text(encoding="utf-8"))
+        self.assertIn("ExecStart=", unit.read_text(encoding="utf-8"))
+        self.assertIn("Reset", proc.stdout)
+        self.assertIn("Restored", proc.stdout)
+
     def test_install_script_uninstall_and_purge(self) -> None:
         xdg_dir = Path(self.tmp.name) / "xdg-uninstall"
         env = os.environ.copy()
@@ -1950,6 +2097,7 @@ class SocketProtocolTests(unittest.TestCase):
             ["--purge"],
             ["--uninstall", "--systemd"],
             ["--uninstall", "--update-voices"],
+            ["--uninstall", "--reset"],
         ):
             with self.subTest(bad_args=bad_args):
                 proc = subprocess.run(

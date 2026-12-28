@@ -31,7 +31,7 @@ chmod +x speech_dispatcher/install.sh
 
 利用する Python を指定したい場合は `PYTHON_BIN=/path/to/python ./speech_dispatcher/install.sh` を使ってください（存在しない場合はエラーになり、シェルから解決できる絶対パスが設定に書き込まれます）。`XDG_CONFIG_HOME` を変更している場合も、systemd ユニットにはその配置先の `config.json` が書き込まれます。
 
-既存の `voices/*.wav` は既定では上書きされません。`tune_voices.py --apply` などで更新した参照音声を配置先へ反映したい場合は `./speech_dispatcher/install.sh --update-voices` を実行してください（`config.json` は既存のまま保持されます）。
+既存の `voices/*.wav` は既定では上書きされません。`tune_voices.py --apply` などで更新した参照音声を配置先へ反映したい場合は `./speech_dispatcher/install.sh --update-voices` を実行してください（`config.json` は既存のまま保持されます）。`config.json` と参照 WAV を同梱の標準設定へ戻したい場合は `./speech_dispatcher/install.sh --reset` を実行します（`--systemd` と併用するとユニットも再生成されます）。
 
 導入したモジュール設定と systemd ユニットを削除する場合は `--uninstall` を実行します。`config.json`・参照 WAV・リーダーの保存設定は既定で保持され、`--purge` を併用すると `~/.config/irodori-tts-spd/` ごと削除します（`speechd.conf` の追記は手動で削除してください）。
 
@@ -129,12 +129,10 @@ spd-say -o irodori -i -30 "少し小さめの音量で話します。"
 | `boy` | `child_male` | 明るく元気な少年系 |
 | `girl` | `child_female` | 透明感たっぷりの可愛い少女・妹系 |
 
-※既に `~/.config/irodori-tts-spd/config.json` がある状態でプリセットを更新する場合、`install.sh` は既存 `config.json` と既存 `voices/*.wav` を上書きしないため、手動で以下を実行してからデーモンと Speech Dispatcher を再起動してください。
+※既に `~/.config/irodori-tts-spd/config.json` がある状態でプリセットを更新する場合、`install.sh` は既存 `config.json` と既存 `voices/*.wav` を上書きしないため、`./speech_dispatcher/install.sh --reset` を実行してからデーモンと Speech Dispatcher を再起動してください（手動で `config.example.json` と `voices/*.wav` をコピーしても同じです）。
 
 ```bash
-cp speech_dispatcher/config.example.json ~/.config/irodori-tts-spd/config.json
-mkdir -p ~/.config/irodori-tts-spd/voices
-cp speech_dispatcher/voices/*.wav ~/.config/irodori-tts-spd/voices/
+./speech_dispatcher/install.sh --systemd --reset
 ```
 
 ## 長文の分割合成
@@ -173,7 +171,9 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 
 終了時の設定（モジュール・言語・音声・速度・高さ・音量・句読点・スペリング・SSML）は `~/.config/irodori-tts-spd/reader-state.json` に保存され、次回起動時に読み込まれます。CLI で明示した値は保存値より優先され、保存値がない項目だけ Speech Dispatcher の現在値を使います。保存先は `--state-file PATH` で変更でき、`--no-state` で読み書きを無効にできます。環境変数 `IRODORI_SPD_READER_STATE` でも保存先を指定できます。保存ファイルが壊れている場合はエラーを表示しつつ、Speech Dispatcher の現在値で起動します。接続・再接続の通信はバックグラウンドで行い、完了後に画面へ反映するため、Speech Dispatcher の起動待ちでウインドウが固まりません。
 
-右側の「サービス管理」パネルでは、`speech-dispatcher.service` と `irodori-tts-spd.service` の状態（稼働中・停止・失敗・未インストールなど）を確認し、開始・停止・再起動できます。操作は `systemctl --user` で行い、Speech Dispatcher の停止時はソケット経由の自動再起動を防ぐため `speech-dispatcher.socket` も停止します。Speech Dispatcher を開始・再起動した後は、起動完了を待ってアプリがバックグラウンドで自動再接続します（サービス経由の再接続ではクライアントライブラリの自動起動を使わず、起動直後の接続失敗も数秒間再試行します）。`irodori-tts-spd.service` は `install.sh --systemd` で配置したユニットが対象で、未配置の場合は「未インストール」と表示されます。systemd のユーザーインスタンスに接続できない環境では状態取得エラーを表示します。
+右側パネル上部の「セットアップ」では、「インストール」（`install.sh --systemd`）、「標準設定へ戻す」（`install.sh --systemd --reset`）、「アンインストール」（`install.sh --uninstall`）を実行できます。いずれもバックグラウンドで実行し、完了後に `systemctl --user daemon-reload` でユニットを再読み込みしてサービス状態を更新します。「標準設定へ戻す」は `config.json` と参照 WAV を同梱の標準設定に戻しますが、リーダーの保存設定（`reader-state.json`）は保持します。
+
+その下の「サービス管理」では、`speech-dispatcher.service` と `irodori-tts-spd.service` の状態（稼働中・停止・失敗・未インストールなど）を確認し、開始・停止・再起動できます。Irodori-TTS デーモンには「自動起動を有効化」「自動起動を無効化」ボタンもあり、`systemctl --user enable/disable irodori-tts-spd.service` を実行します。操作は `systemctl --user` で行い、Speech Dispatcher の停止時はソケット経由の自動再起動を防ぐため `speech-dispatcher.socket` も停止します。Speech Dispatcher を開始・再起動した後は、起動完了を待ってアプリがバックグラウンドで自動再接続します（サービス経由の再接続ではクライアントライブラリの自動起動を使わず、起動直後の接続失敗も数秒間再試行します）。`irodori-tts-spd.service` は `install.sh --systemd` で配置したユニットが対象で、未配置の場合は「未インストール」と表示されます。systemd のユーザーインスタンスに接続できない環境では状態取得エラーを表示します。
 
 各サービスの「ログを表示」を押すと、`journalctl --user --unit <unit> --lines 200 --no-pager --output=short-iso --reverse` で取得した直近 200 行のログを新しい順に表示します。ログは「ログ更新」で再取得でき、「閉じる」または「ログを隠す」で折りたためます。サービス操作後、ログ欄を開いている場合は自動でログを再取得します。`journalctl` がない環境やユーザージャーナルを読めない環境では、ログ欄にエラーを表示します。サービス管理とログはメインウインドウ右側の専用パネルに表示し、メイン画面にはスクロールバーを付けません。右パネルだけが必要に応じて縦スクロールするため、ログを開いても画面の高さを超えず、ログを開いたときは右パネルがログ欄の位置まで自動でスクロールします。
 

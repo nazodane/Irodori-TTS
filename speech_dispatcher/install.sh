@@ -12,6 +12,7 @@ SYSTEMD_USER_DIR="${XDG_CONFIG_HOME}/systemd/user"
 
 INSTALL_SYSTEMD=0
 UPDATE_VOICES=0
+RESET=0
 UNINSTALL=0
 PURGE=0
 for arg in "$@"; do
@@ -22,6 +23,9 @@ for arg in "$@"; do
     --update-voices)
       UPDATE_VOICES=1
       ;;
+    --reset)
+      RESET=1
+      ;;
     --uninstall)
       UNINSTALL=1
       ;;
@@ -30,7 +34,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       cat <<EOF
-Usage: $(basename "$0") [--systemd] [--update-voices]
+Usage: $(basename "$0") [--systemd] [--update-voices] [--reset]
        $(basename "$0") --uninstall [--purge]
 
 Install the Irodori-TTS Speech Dispatcher generic module configuration:
@@ -42,6 +46,7 @@ Install the Irodori-TTS Speech Dispatcher generic module configuration:
 Options:
   --systemd         Also write the systemd --user service unit.
   --update-voices   Overwrite existing reference WAVs in the config directory.
+  --reset           Restore config.json and all reference WAVs to bundled defaults.
   --uninstall       Remove the installed module config and systemd unit.
   --purge           With --uninstall, also remove ${IRODORI_SPD_DIR}
                     (config, voices, and saved reader settings).
@@ -61,8 +66,8 @@ if [[ "$PURGE" -eq 1 && "$UNINSTALL" -ne 1 ]]; then
   echo "--purge requires --uninstall." >&2
   exit 1
 fi
-if [[ "$UNINSTALL" -eq 1 ]] && [[ "$INSTALL_SYSTEMD" -eq 1 || "$UPDATE_VOICES" -eq 1 ]]; then
-  echo "--uninstall cannot be combined with --systemd or --update-voices." >&2
+if [[ "$UNINSTALL" -eq 1 ]] && [[ "$INSTALL_SYSTEMD" -eq 1 || "$UPDATE_VOICES" -eq 1 || "$RESET" -eq 1 ]]; then
+  echo "--uninstall cannot be combined with --systemd, --update-voices, or --reset." >&2
   exit 1
 fi
 
@@ -132,7 +137,10 @@ sed \
   "${SCRIPT_DIR}/irodori-generic.conf" > "${SPD_MODULES_DIR}/irodori-generic.conf"
 echo "Wrote ${SPD_MODULES_DIR}/irodori-generic.conf"
 
-if [[ ! -f "${IRODORI_SPD_DIR}/config.json" ]]; then
+if [[ "$RESET" -eq 1 ]]; then
+  cp "${SCRIPT_DIR}/config.example.json" "${IRODORI_SPD_DIR}/config.json"
+  echo "Reset ${IRODORI_SPD_DIR}/config.json to bundled defaults"
+elif [[ ! -f "${IRODORI_SPD_DIR}/config.json" ]]; then
   cp "${SCRIPT_DIR}/config.example.json" "${IRODORI_SPD_DIR}/config.json"
   echo "Wrote ${IRODORI_SPD_DIR}/config.json"
 else
@@ -145,12 +153,14 @@ if [[ -d "${SCRIPT_DIR}/voices" ]]; then
   for wav in "${SCRIPT_DIR}/voices/"*.wav; do
     [[ -e "$wav" ]] || continue
     dest="${IRODORI_SPD_DIR}/voices/$(basename "$wav")"
-    if [[ "$UPDATE_VOICES" -eq 1 || ! -f "$dest" ]]; then
+    if [[ "$RESET" -eq 1 || "$UPDATE_VOICES" -eq 1 || ! -f "$dest" ]]; then
       cp "$wav" "$dest"
       copied_voices=$((copied_voices + 1))
     fi
   done
-  if [[ "$UPDATE_VOICES" -eq 1 ]]; then
+  if [[ "$RESET" -eq 1 ]]; then
+    echo "Restored ${copied_voices} reference WAV(s) in ${IRODORI_SPD_DIR}/voices"
+  elif [[ "$UPDATE_VOICES" -eq 1 ]]; then
     echo "Updated ${copied_voices} reference WAV(s) in ${IRODORI_SPD_DIR}/voices"
   else
     echo "Copied ${copied_voices} missing reference WAV(s) to ${IRODORI_SPD_DIR}/voices"

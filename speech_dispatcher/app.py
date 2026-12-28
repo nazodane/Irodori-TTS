@@ -276,6 +276,7 @@ class ManagedService:
     unit: str
     label: str
     stop_units: tuple[str, ...] = ()
+    autostart_controls: bool = False
 
     def stop_targets(self) -> tuple[str, ...]:
         return self.stop_units or (self.unit,)
@@ -291,9 +292,29 @@ SPEECH_DISPATCHER_SERVICE = ManagedService(
 IRODORI_SERVICE = ManagedService(
     unit=IRODORI_SERVICE_UNIT,
     label="Irodori-TTS デーモン",
+    autostart_controls=True,
 )
 MANAGED_SERVICES = (SPEECH_DISPATCHER_SERVICE, IRODORI_SERVICE)
-SERVICE_ACTIONS = frozenset({"start", "stop", "restart"})
+SERVICE_ACTIONS = frozenset({"start", "stop", "restart", "enable", "disable"})
+AUTOSTART_ACTIONS = frozenset({"enable", "disable"})
+SERVICE_ACTION_LABELS = {
+    "start": "開始",
+    "stop": "停止",
+    "restart": "再起動",
+    "enable": "自動起動の有効化",
+    "disable": "自動起動の無効化",
+}
+SETUP_ACTIONS = frozenset({"install", "reset", "uninstall"})
+SETUP_ACTION_LABELS = {
+    "install": "インストール",
+    "reset": "標準設定へ戻す",
+    "uninstall": "アンインストール",
+}
+SETUP_ACTION_ARGS = {
+    "install": ("--systemd",),
+    "reset": ("--systemd", "--reset"),
+    "uninstall": ("--uninstall",),
+}
 
 ACTIVE_STATE_LABELS = {
     "active": "稼働中",
@@ -366,11 +387,12 @@ def _run_command(
             timeout=timeout,
         )
     except FileNotFoundError as exc:
-        hint = (
-            "systemd が利用可能か確認してください。"
-            if argv[0] == "systemctl"
-            else "systemd の journal が利用可能か確認してください。"
-        )
+        hints = {
+            "systemctl": "systemd が利用可能か確認してください。",
+            "journalctl": "systemd の journal が利用可能か確認してください。",
+            "bash": "bash が利用可能か確認してください。",
+        }
+        hint = hints.get(argv[0], f"{argv[0]} が利用可能か確認してください。")
         raise RuntimeError(f"{argv[0]} が見つかりません。{hint}") from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{argv[0]} がタイムアウトしました: {' '.join(argv[1:])}") from exc
@@ -438,10 +460,13 @@ def run_service_action(
     runner: Callable[..., Any] | None = None,
     timeout: float = 30.0,
 ) -> str:
-    """Start, stop, or restart a managed service using ``systemctl --user``."""
+    """Control a managed service or its autostart with ``systemctl --user``."""
     if action not in SERVICE_ACTIONS:
         raise ValueError(f"Unknown service action: {action!r}")
-    units = service.stop_targets() if action == "stop" else (service.unit,)
+    if action in AUTOSTART_ACTIONS:
+        units: tuple[str, ...] = (service.unit,)
+    else:
+        units = service.stop_targets() if action == "stop" else (service.unit,)
     return _run_systemctl_user(
         [action, *units],
         runner=runner or subprocess.run,
@@ -475,6 +500,43 @@ def query_service_logs(
         timeout=timeout,
         env_updates={"SYSTEMD_COLORS": "0"},
     )
+
+
+def install_script_path() -> Path:
+    """Return the installer bundled next to the reader window."""
+    return Path(__file__).resolve().parent / "install.sh"
+
+
+def build_setup_command(action: str, *, script_path: Path | None = None) -> list[str]:
+    """Build the installer invocation for one sidebar setup action."""
+    if action not in SETUP_ACTIONS:
+        raise ValueError(f"Unknown setup action: {action!r}")
+    script = Path(script_path) if script_path is not None else install_script_path()
+    if not script.is_file():
+        raise RuntimeError(f"インストールスクリプトが見つかりません: {script}")
+    return ["bash", str(script), *SETUP_ACTION_ARGS[action]]
+
+
+def run_setup_action(
+    action: str,
+    *,
+    runner: Callable[..., Any] | None = None,
+    script_path: Path | None = None,
+    python_bin: str | None = None,
+    timeout: float = 120.0,
+) -> str:
+    """Run one install/reset/uninstall action, then reload the user systemd units."""
+    command = build_setup_command(action, script_path=script_path)
+    run = runner or subprocess.run
+    env_update = {
+        "PYTHON_BIN": python_bin or os.environ.get("PYTHON_BIN") or sys.executable,
+    }
+    output = _run_command(command, runner=run, timeout=timeout, env_updates=env_update)
+    try:
+        _run_systemctl_user(["daemon-reload"], runner=run, timeout=timeout)
+    except Exception as exc:
+        raise RuntimeError(f"systemd ユーザー設定の再読み込みに失敗しました: {exc}") from exc
+    return output
 
 
 _USE_CONFIG_AUTOSPAWN = object()
@@ -740,6 +802,8 @@ class ReaderWindow(_WindowBase):
         self._service_log_busy: set[str] = set()
         self._service_status: dict[str, ServiceStatus] = {}
         self._service_widgets: dict[str, dict[str, Any]] = {}
+        self._setup_busy = False
+        self._setup_widgets: dict[str, Any] = {}
         self._connect_in_progress = False
         self._connect_pending = False
         self._connect_generation = 0
@@ -874,6 +938,9 @@ class ReaderWindow(_WindowBase):
         service_panel.set_size_request(380, -1)
         window_box.append(service_panel)
 
+        self._build_setup_controls(service_panel)
+        service_panel.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
         service_heading = Gtk.Label(label="サービス管理")
         service_heading.add_css_class("heading")
         service_heading.set_xalign(0)
@@ -957,6 +1024,104 @@ class ReaderWindow(_WindowBase):
         box.append(button)
         return button
 
+    def _build_setup_controls(self, panel: Any) -> None:
+        heading = Gtk.Label(label="セットアップ", xalign=0)
+        heading.add_css_class("heading")
+        panel.append(heading)
+
+        buttons: dict[str, Any] = {}
+        first_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        panel.append(first_row)
+        for action in ("install", "reset"):
+            button = Gtk.Button(label=SETUP_ACTION_LABELS[action])
+            button.set_hexpand(True)
+            button.connect("clicked", lambda _button, act=action: self.on_setup_action(act))
+            first_row.append(button)
+            buttons[action] = button
+
+        uninstall_button = Gtk.Button(label=SETUP_ACTION_LABELS["uninstall"])
+        uninstall_button.connect(
+            "clicked", lambda _button, act="uninstall": self.on_setup_action(act)
+        )
+        panel.append(uninstall_button)
+        buttons["uninstall"] = uninstall_button
+
+        status_label = Gtk.Label(label="", xalign=0)
+        status_label.set_wrap(True)
+        status_label.set_selectable(True)
+        status_label.set_visible(False)
+        panel.append(status_label)
+        self._setup_widgets = {"buttons": buttons, "status": status_label}
+
+    def _set_setup_buttons_sensitive(self, enabled: bool) -> None:
+        for button in self._setup_widgets.get("buttons", {}).values():
+            button.set_sensitive(enabled)
+
+    def _set_setup_status(self, text: str) -> None:
+        status_label = self._setup_widgets.get("status")
+        if status_label is None:
+            return
+        status_label.set_text(text)
+        status_label.set_visible(bool(text))
+
+    def on_setup_action(self, action: str) -> None:
+        if action not in SETUP_ACTIONS:
+            return
+        if self._closing or self._setup_busy:
+            return
+        self._setup_busy = True
+        self._set_setup_buttons_sensitive(False)
+        label = SETUP_ACTION_LABELS[action]
+        self._set_setup_status(f"{label}を実行中…")
+        self._set_status(f"{label}を実行しています…")
+        thread = threading.Thread(
+            target=self._setup_worker,
+            args=(action,),
+            name=f"speech-setup-{action}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _setup_worker(self, action: str) -> None:
+        output: str | None = None
+        error: str | None = None
+        try:
+            output = run_setup_action(action)
+        except Exception as exc:
+            error = str(exc)
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._setup_task_done, action, output, error)
+
+    def _setup_task_done(
+        self,
+        action: str,
+        output: str | None,
+        error: str | None,
+    ) -> bool:
+        if self._closing:
+            return False
+        self._setup_busy = False
+        self._set_setup_buttons_sensitive(True)
+        label = SETUP_ACTION_LABELS[action]
+        status_label = self._setup_widgets.get("status")
+        if status_label is not None:
+            status_label.set_tooltip_text((output or "").strip() or None)
+        if error is not None:
+            message = f"{label}に失敗しました: {error}"
+            self._set_setup_status(message)
+            self._set_status(message)
+            return False
+        if action == "install":
+            message = "インストールが完了しました。必要に応じてサービスを起動してください。"
+        elif action == "reset":
+            message = "標準設定へ戻しました。Irodori-TTS デーモンを再起動すると反映されます。"
+        else:
+            message = "アンインストールが完了しました。speechd.conf の設定を確認してください。"
+        self._set_setup_status(message)
+        self._set_status(message)
+        self.refresh_services()
+        return False
+
     def _build_service_controls(self, container: Any) -> None:
         for index, service in enumerate(MANAGED_SERVICES):
             if index:
@@ -995,14 +1160,30 @@ class ReaderWindow(_WindowBase):
             buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             group.append(buttons)
             action_buttons: dict[str, Any] = {}
-            for action, label in (("start", "開始"), ("stop", "停止"), ("restart", "再起動")):
-                button = Gtk.Button(label=label)
+            for action in ("start", "stop", "restart"):
+                button = Gtk.Button(label=SERVICE_ACTION_LABELS[action])
                 button.connect(
                     "clicked",
                     lambda _button, item=service, act=action: self.on_service_action(item, act),
                 )
                 buttons.append(button)
                 action_buttons[action] = button
+
+            if service.autostart_controls:
+                autostart_buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                group.append(autostart_buttons)
+                for action, label in (
+                    ("enable", "自動起動を有効化"),
+                    ("disable", "自動起動を無効化"),
+                ):
+                    button = Gtk.Button(label=label)
+                    button.set_hexpand(True)
+                    button.connect(
+                        "clicked",
+                        lambda _button, item=service, act=action: self.on_service_action(item, act),
+                    )
+                    autostart_buttons.append(button)
+                    action_buttons[action] = button
 
             log_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             log_box.set_visible(False)
@@ -1049,8 +1230,18 @@ class ReaderWindow(_WindowBase):
         widgets = self._service_widgets.get(service.unit)
         if widgets is None:
             return
-        for name in ("refresh", "start", "stop", "restart", "log_button"):
-            widgets[name].set_sensitive(enabled)
+        for name in (
+            "refresh",
+            "start",
+            "stop",
+            "restart",
+            "enable",
+            "disable",
+            "log_button",
+        ):
+            widget = widgets.get(name)
+            if widget is not None:
+                widget.set_sensitive(enabled)
 
     def refresh_services(self) -> None:
         for service in MANAGED_SERVICES:
@@ -1074,9 +1265,11 @@ class ReaderWindow(_WindowBase):
         self._set_service_buttons_sensitive(service, enabled=False)
         if action == "status":
             widgets["status"].set_text("状態を確認中…")
+        elif action in AUTOSTART_ACTIONS:
+            verb = "有効化" if action == "enable" else "無効化"
+            widgets["status"].set_text(f"自動起動を{verb}中…")
         else:
-            labels = {"start": "開始", "stop": "停止", "restart": "再起動"}
-            widgets["status"].set_text(f"{labels[action]}を実行中…")
+            widgets["status"].set_text(f"{SERVICE_ACTION_LABELS[action]}を実行中…")
         thread = threading.Thread(
             target=self._service_worker,
             args=(service, action),
@@ -1132,19 +1325,23 @@ class ReaderWindow(_WindowBase):
             )
             can_control = status.load_state not in {"not-found", "masked"}
             for name in SERVICE_ACTIONS:
-                widgets[name].set_sensitive(can_control)
+                widget = widgets.get(name)
+                if widget is not None:
+                    widget.set_sensitive(can_control)
         else:
             widgets["status"].set_text(f"状態取得エラー: {status_error}")
             widgets["status"].set_tooltip_text(str(status_error))
             for name in SERVICE_ACTIONS:
-                widgets[name].set_sensitive(False)
+                widget = widgets.get(name)
+                if widget is not None:
+                    widget.set_sensitive(False)
 
         if action == "status":
             if status_error:
                 self._set_status(f"{service.label} の状態取得に失敗しました: {status_error}")
             return False
 
-        action_label = {"start": "開始", "stop": "停止", "restart": "再起動"}[action]
+        action_label = SERVICE_ACTION_LABELS[action]
         if action_error:
             self._set_status(f"{service.label} の{action_label}に失敗しました: {action_error}")
             return False
@@ -1160,6 +1357,9 @@ class ReaderWindow(_WindowBase):
                 # The systemd socket listens before the daemon finishes initializing;
                 # connect in the background and retry briefly instead of freezing GTK.
                 self.connect_dispatcher(force=True, autospawn=False, retry_seconds=5.0)
+        elif action in AUTOSTART_ACTIONS:
+            verb = "有効化" if action == "enable" else "無効化"
+            self._set_status(f"{service.label} の自動起動を{verb}しました。")
         else:
             self._set_status(f"{service.label} を{action_label}しました。")
         if status_error:
