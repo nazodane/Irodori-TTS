@@ -510,6 +510,21 @@ class LongTextSplittingTests(unittest.TestCase):
             ],
         )
 
+    def test_iter_sentence_to_fit_predicts_the_right_half_lazily(self) -> None:
+        calls: list[str] = []
+
+        def too_long(text: str) -> bool:
+            calls.append(text)
+            return len(text) > 6
+
+        stream = long_text.iter_sentence_to_fit("aaa、bbb、ccc", too_long=too_long)
+        self.assertEqual(next(stream), "aaa、")
+        self.assertEqual(calls, ["aaa、bbb、ccc", "aaa、bbb、", "aaa、"])
+        self.assertEqual(next(stream), "bbb、")
+        self.assertNotIn("ccc", calls)
+        self.assertEqual(list(stream), ["ccc"])
+        self.assertEqual(calls[-1], "ccc")
+
 
 class _FakeLongTextTokenizer:
     def encode(self, text: str) -> torch.Tensor:
@@ -691,6 +706,58 @@ class LongTextSynthesisTests(unittest.TestCase):
             engine.synthesize(text="一文だけ。", voice="default", volume=100)
         # One release for the limit prediction and one even though synthesis failed.
         self.assertEqual(empty_cache.call_count, 2)
+
+    def test_stream_chunks_match_joined_audio_pauses(self) -> None:
+        runtime = _FakeLongTextRuntime()
+        engine = _make_long_text_engine(runtime)
+        with patch("speech_dispatcher.server.secrets.randbits", return_value=1234):
+            chunks = list(
+                engine.iter_pcm_chunks(
+                    text="一。二。\n三。",
+                    voice="calm_female",
+                    rate=25,
+                    volume=100,
+                )
+            )
+        self.assertEqual(
+            [(len(c.pcm), c.sample_rate, c.channels, c.paragraph) for c in chunks],
+            [(10, 100, 1, 0), (70, 100, 1, 0), (150, 100, 1, 1)],
+        )
+        self.assertEqual([c.pause_seconds for c in chunks], [0.0, 0.3, 0.7])
+        self.assertEqual([c.duration for c in chunks], [0.05, 0.05, 0.05])
+        self.assertEqual([req.text for req in runtime.requests], ["一。", "二。", "三。"])
+        expected_scale = rate_to_duration_scale(25, base_scale=1.1)
+        for req in runtime.requests:
+            self.assertEqual(req.voice_caption, "落ち着いた女性")
+            self.assertEqual(req.style_caption, "steady narration")
+            self.assertEqual(req.seed, 1234)
+            self.assertAlmostEqual(req.duration_scale, expected_scale)
+            self.assertFalse(req.split_long_text)
+
+    def test_stream_plans_and_synthesizes_one_sentence_at_a_time(self) -> None:
+        runtime = _FakeLongTextRuntime(seconds_per_char=0.001)
+        engine = _make_long_text_engine(runtime)
+        stream = engine.iter_pcm_chunks(text="一。二。", voice="default", volume=100)
+        try:
+            first = next(stream)
+            self.assertEqual(first.paragraph, 0)
+            self.assertEqual(runtime.predict_calls, ["一。"])
+            self.assertEqual([req.text for req in runtime.requests], ["一。"])
+            second = next(stream)
+            self.assertEqual(second.pause_seconds, 0.3)
+            self.assertEqual(runtime.predict_calls, ["一。", "二。"])
+            self.assertEqual([req.text for req in runtime.requests], ["一。", "二。"])
+            with self.assertRaises(StopIteration):
+                next(stream)
+        finally:
+            stream.close()
+
+    def test_stream_rejects_unregistered_voice_split_before_audio(self) -> None:
+        runtime = _FakeLongTextRuntime()
+        engine = _make_long_text_engine(runtime)
+        with self.assertRaisesRegex(ValueError, "invalid_argument"):
+            list(engine.iter_pcm_chunks(text="一。二。", voice=None, volume=100))
+        self.assertEqual(runtime.requests, [])
 
 
 class ReaderAppHelperTests(unittest.TestCase):
@@ -959,6 +1026,7 @@ class SocketProtocolTests(unittest.TestCase):
             ({"cmd": "synthesize", "text": "x", "rate": "fast"}, "'rate' must be a number."),
             ({"cmd": "synthesize", "text": "x", "volume": True}, "'volume' must be a number."),
             ({"cmd": "synthesize", "text": "x", "pitch": float("nan")}, "'pitch' must be finite."),
+            ({"cmd": "synthesize", "text": "x", "stream": "yes"}, "'stream' must be a boolean."),
         ]
         for payload, expected in cases:
             with self.subTest(expected=expected):
@@ -1029,6 +1097,120 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(self.engine.calls[0]["volume"], 80.0)
         self.assertEqual(self.engine.calls[0]["pitch"], -10.0)
         self.assertEqual(self.engine.calls[0]["language"], "ja")
+
+    def test_streaming_request_flushes_first_chunk_before_later_chunks(self) -> None:
+        runtime = _FakeLongTextRuntime(seconds_per_char=0.001)
+        engine = _make_long_text_engine(runtime)
+        gate = threading.Event()
+        original_synthesize = runtime.synthesize
+
+        def gated_synthesize(req: Any):
+            if runtime.requests:
+                gate.wait(5)
+            return original_synthesize(req)
+
+        runtime.synthesize = gated_synthesize  # type: ignore[method-assign]
+        sock_path = Path(self.tmp.name) / "stream.sock"
+        stream_server = server._UnixServer(
+            str(sock_path),
+            server._RequestHandler,
+            engine,  # type: ignore[arg-type]
+        )
+        server_thread = threading.Thread(target=stream_server.serve_forever, daemon=True)
+        server_thread.start()
+
+        class _Sink:
+            def __init__(self) -> None:
+                self.data = bytearray()
+                self.first_chunk_written = threading.Event()
+
+            def write(self, data: bytes) -> int:
+                self.data.extend(data)
+                # 44-byte streaming WAV header + 10 bytes for the first 5-sample chunk.
+                if len(self.data) >= 54:
+                    self.first_chunk_written.set()
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        sink = _Sink()
+        result: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                result["header"] = client.stream_request(
+                    sock_path,
+                    {
+                        "cmd": "synthesize",
+                        "text": "一。二。",
+                        "voice": "default",
+                        "stream": True,
+                    },
+                    timeout=5.0,
+                    sink=sink,
+                )
+            except Exception as exc:  # pragma: no cover - assertion reports it
+                result["error"] = exc
+
+        worker_thread = threading.Thread(target=worker, daemon=True)
+        try:
+            worker_thread.start()
+            self.assertTrue(
+                sink.first_chunk_written.wait(5.0),
+                msg=f"first chunk never streamed: {result!r}",
+            )
+            self.assertEqual(len(sink.data), 54)
+            self.assertTrue(worker_thread.is_alive())
+            gate.set()
+            worker_thread.join(timeout=5.0)
+            self.assertFalse(worker_thread.is_alive())
+            self.assertNotIn("error", result)
+            self.assertEqual(result["header"]["type"], "done")
+            self.assertAlmostEqual(result["header"]["duration"], 0.4)
+            data = bytes(sink.data)
+            self.assertEqual(data[:4], b"RIFF")
+            self.assertEqual(data[8:12], b"WAVE")
+            self.assertEqual(struct.unpack("<I", data[4:8])[0], 0xFFFFFFFF)
+            self.assertEqual(data[36:40], b"data")
+            self.assertEqual(struct.unpack("<I", data[40:44])[0], 0xFFFFFFFF)
+            self.assertEqual(len(data), 44 + 10 + 70)
+        finally:
+            gate.set()
+            stream_server.shutdown()
+            stream_server.server_close()
+            server_thread.join(timeout=2)
+
+    def test_streaming_request_reports_split_voice_error_without_audio(self) -> None:
+        runtime = _FakeLongTextRuntime(seconds_per_char=0.001)
+        engine = _make_long_text_engine(runtime)
+        sock_path = Path(self.tmp.name) / "stream-error.sock"
+        stream_server = server._UnixServer(
+            str(sock_path),
+            server._RequestHandler,
+            engine,  # type: ignore[arg-type]
+        )
+        server_thread = threading.Thread(target=stream_server.serve_forever, daemon=True)
+        server_thread.start()
+        sink = io.BytesIO()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "invalid_argument"):
+                client.stream_request(
+                    sock_path,
+                    {
+                        "cmd": "synthesize",
+                        "text": "一。二。",
+                        "voice": "none",
+                        "stream": True,
+                    },
+                    timeout=5.0,
+                    sink=sink,
+                )
+            self.assertEqual(sink.getvalue(), b"")
+        finally:
+            stream_server.shutdown()
+            stream_server.server_close()
+            server_thread.join(timeout=2)
 
     def test_client_reports_server_error(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "boom"):

@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,9 @@ from speech_dispatcher.config import (  # noqa: E402
 from speech_dispatcher.long_text import (  # noqa: E402
     PARAGRAPH_PAUSE_SECONDS,
     SENTENCE_PAUSE_SECONDS,
+    TextChunk,
+    iter_sentence_to_fit,
+    segment_text,
     split_text_for_synthesis,
 )
 
@@ -80,20 +84,47 @@ def _release_cuda_cache(runtime: Any) -> None:
     torch.cuda.empty_cache()
 
 
-def encode_pcm16_wav_bytes(audio_tensor: Any, sample_rate: int, gain: float = 1.0) -> bytes:
-    """Encode a (channels, samples) float tensor into PCM_16 WAV bytes in memory."""
+@dataclass(frozen=True)
+class PcmChunk:
+    """One streamed piece of PCM16LE audio, including any silence before it."""
+
+    pcm: bytes
+    sample_rate: int
+    channels: int
+    paragraph: int
+    duration: float
+    pause_seconds: float
+
+
+def encode_pcm16_raw_bytes(audio_tensor: Any, gain: float = 1.0) -> tuple[bytes, int]:
+    """Encode a (channels, samples) float tensor as interleaved PCM16LE and return channels."""
     import torch
 
     audio = audio_tensor.detach().to(device="cpu", dtype=torch.float32)
     if audio.ndim == 1:
         audio = audio.unsqueeze(0)
+    elif audio.ndim != 2:
+        raise ValueError(f"Expected mono/stereo audio, got shape {tuple(audio.shape)}")
     if gain != 1.0:
         audio = audio * float(gain)
     pcm = (audio.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
     channels = int(pcm.shape[0])
     # Interleave channels if stereo/multi-channel.
     raw = pcm.transpose(0, 1).contiguous().numpy().tobytes()
+    return raw, channels
 
+
+def _silence_pcm16_bytes(sample_rate: int, channels: int, seconds: float) -> bytes:
+    """Return a block of PCM16LE silence with the same frame count as the WAV join path."""
+    frames = int(round(float(seconds) * int(sample_rate)))
+    if frames <= 0:
+        return b""
+    return b"\x00\x00" * (frames * int(channels))
+
+
+def encode_pcm16_wav_bytes(audio_tensor: Any, sample_rate: int, gain: float = 1.0) -> bytes:
+    """Encode a (channels, samples) float tensor into PCM_16 WAV bytes in memory."""
+    raw, channels = encode_pcm16_raw_bytes(audio_tensor, gain=gain)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav_file:
         wav_file.setnchannels(channels)
@@ -509,6 +540,260 @@ class SynthesisEngine:
         )
         return wav_bytes, result_sample_rate, duration_s
 
+    def iter_pcm_chunks(
+        self,
+        *,
+        text: str,
+        voice: str | None = None,
+        rate: float = 0.0,
+        volume: float = 100.0,
+        pitch: float = 0.0,  # Accepted for protocol compatibility; unused by Irodori-TTS.
+        language: str | None = None,
+        conn: socket.socket | None = None,
+    ):
+        """Yield each synthesized chunk as PCM16LE so callers can play it immediately.
+
+        Planning is lazy for registered voices: a sentence's length prediction happens only
+        when it is reached, so playback starts after the first sentence instead of waiting
+        for every sentence's duration estimate. The leading pause before a chunk is included
+        in its ``pcm`` bytes. Encoding uses the same gain and pause rounding as
+        :meth:`synthesize`, so concatenated streamed PCM matches the non-streamed WAV body.
+        """
+        del pitch, language
+        voice_name, profile = self.config.resolve_voice(voice)
+        if not apply_text_prefix(text, profile.text_prefix, profile.text_suffix):
+            return
+        gain = volume_to_gain(volume)
+        if gain <= 0.0:
+            return
+
+        duration_scale = rate_to_duration_scale(rate, base_scale=profile.duration_scale)
+        effective_seed = profile.seed if profile.seed is not None else secrets.randbits(63)
+        limit_cache: dict[str, bool] = {}
+
+        def too_long(raw_text: str) -> bool:
+            prepared = apply_text_prefix(raw_text, profile.text_prefix, profile.text_suffix)
+            if not prepared:
+                return False
+            cached = limit_cache.get(prepared)
+            if cached is not None:
+                return cached
+            exceeds = self._prepared_text_exceeds_limit(
+                prepared,
+                profile=profile,
+                duration_scale=duration_scale,
+                seed=effective_seed,
+            )
+            limit_cache[prepared] = exceeds
+            return exceeds
+
+        def lazy_chunks():
+            for segment in segment_text(text):
+                for part in iter_sentence_to_fit(segment.text, too_long=too_long):
+                    yield TextChunk(text=part, paragraph=segment.paragraph)
+
+        emitted = 0
+        result_sample_rate: int | None = None
+        channels: int | None = None
+        total_frames = 0
+        synth_ms = 0.0
+        previous_paragraph: int | None = None
+
+        with self._lock:
+            if not self._is_registered_voice(voice):
+                planned = split_text_for_synthesis(text, too_long=too_long)
+                if len(planned) > 1:
+                    raise ValueError(
+                        "invalid_argument: splitting text requires a registered voice profile; "
+                        f"got voice={voice!r}."
+                    )
+                chunks = planned
+            else:
+                chunks = lazy_chunks()
+
+            if conn is not None and _client_disconnected(conn):
+                print("[irodori-spd] Skipping cancelled request", flush=True)
+                return
+
+            for chunk in chunks:
+                if emitted and conn is not None and _client_disconnected(conn):
+                    print("[irodori-spd] Skipping cancelled request", flush=True)
+                    return
+                prepared = apply_text_prefix(chunk.text, profile.text_prefix, profile.text_suffix)
+                if not prepared:
+                    continue
+                req = self._sampling_request(
+                    text=prepared,
+                    profile=profile,
+                    duration_scale=duration_scale,
+                    seed=effective_seed,
+                )
+                t0 = time.monotonic()
+                try:
+                    result = self.runtime.synthesize(req)
+                finally:
+                    synth_ms += (time.monotonic() - t0) * 1000.0
+                    _release_cuda_cache(self.runtime)
+                chunk_sample_rate = int(result.sample_rate)
+                if result_sample_rate is None:
+                    result_sample_rate = chunk_sample_rate
+                elif chunk_sample_rate != result_sample_rate:
+                    raise ValueError("Synthesized chunks returned different sample rates.")
+                raw, chunk_channels = encode_pcm16_raw_bytes(result.audio, gain=gain)
+                if channels is None:
+                    channels = chunk_channels
+                elif chunk_channels != channels:
+                    raise ValueError("Synthesized chunks returned different channel counts.")
+
+                pause_seconds = 0.0
+                pause_pcm = b""
+                if emitted:
+                    assert previous_paragraph is not None
+                    pause_seconds = (
+                        PARAGRAPH_PAUSE_SECONDS
+                        if chunk.paragraph != previous_paragraph
+                        else SENTENCE_PAUSE_SECONDS
+                    )
+                    pause_pcm = _silence_pcm16_bytes(
+                        chunk_sample_rate, chunk_channels, pause_seconds
+                    )
+                pcm = pause_pcm + raw
+                total_frames += len(pcm) // (chunk_channels * 2)
+                emitted += 1
+                previous_paragraph = chunk.paragraph
+                raw_frames = len(raw) // (chunk_channels * 2)
+                yield PcmChunk(
+                    pcm=pcm,
+                    sample_rate=chunk_sample_rate,
+                    channels=chunk_channels,
+                    paragraph=chunk.paragraph,
+                    duration=raw_frames / float(chunk_sample_rate),
+                    pause_seconds=pause_seconds,
+                )
+
+        if emitted and result_sample_rate is not None:
+            duration_s = total_frames / float(result_sample_rate)
+            if emitted > 1:
+                print(
+                    f"[irodori-spd] split text into {emitted} chunks "
+                    f"(sentence={SENTENCE_PAUSE_SECONDS:g}s, "
+                    f"paragraph={PARAGRAPH_PAUSE_SECONDS:g}s pauses)",
+                    flush=True,
+                )
+            print(
+                f"[irodori-spd] voice={voice_name} chars={len(text)} chunks={emitted} "
+                f"rate={rate:.0f} scale={duration_scale:.2f} vol={volume:.0f} "
+                f"audio={duration_s:.2f}s synth={synth_ms:.0f}ms",
+                flush=True,
+            )
+
+
+def _send_stream_chunk(conn: socket.socket, chunk: PcmChunk) -> None:
+    _send_json_line(
+        conn,
+        {
+            "type": "chunk",
+            "content_length": len(chunk.pcm),
+            "sample_rate": chunk.sample_rate,
+            "channels": chunk.channels,
+            "paragraph": chunk.paragraph,
+            "duration": round(chunk.duration, 4),
+            "pause": round(chunk.pause_seconds, 4),
+        },
+    )
+    if chunk.pcm:
+        conn.sendall(chunk.pcm)
+
+
+def _handle_streaming_synthesis(
+    conn: socket.socket,
+    engine: Any,
+    *,
+    text: str,
+    voice: str | None,
+    rate: float,
+    volume: float,
+    pitch: float,
+    language: str | None,
+) -> None:
+    chunks = engine.iter_pcm_chunks(
+        text=text,
+        voice=voice,
+        rate=rate,
+        volume=volume,
+        pitch=pitch,
+        language=language,
+        conn=conn,
+    )
+    try:
+        first = next(chunks)
+    except StopIteration:
+        chunks.close()
+        _send_json_line(
+            conn,
+            {
+                "ok": True,
+                "content_length": 0,
+                "sample_rate": int(engine.sample_rate),
+                "duration": 0.0,
+            },
+        )
+        return
+    except BaseException:
+        chunks.close()
+        raise
+
+    sample_rate = int(first.sample_rate)
+    channels = int(first.channels)
+    total_frames = 0
+    chunk: PcmChunk | None = first
+    try:
+        # Wait for the first chunk before announcing a stream: validation errors still
+        # arrive as a normal {"ok": false} header that old clients understand.
+        _send_json_line(
+            conn,
+            {
+                "ok": True,
+                "streaming": True,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "sample_width": 2,
+            },
+        )
+        while chunk is not None:
+            if chunk.sample_rate != sample_rate or chunk.channels != channels:
+                raise ValueError("Synthesized chunks returned inconsistent audio formats.")
+            _send_stream_chunk(conn, chunk)
+            total_frames += len(chunk.pcm) // (channels * 2)
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                chunk = None
+        _send_json_line(
+            conn,
+            {
+                "type": "done",
+                "ok": True,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "duration": round(total_frames / float(sample_rate), 4),
+            },
+        )
+    except BrokenPipeError:
+        raise
+    except Exception as exc:
+        print(
+            f"[irodori-spd] Error during streaming synthesis: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            _send_json_line(conn, {"type": "error", "ok": False, "error": str(exc)})
+        except OSError:
+            pass
+    finally:
+        chunks.close()
+
 
 class _RequestHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
@@ -570,6 +855,22 @@ class _RequestHandler(socketserver.BaseRequestHandler):
             language = req.get("language")
             if language is not None and not isinstance(language, str):
                 raise ValueError("'language' must be a string or null.")
+            stream = req.get("stream", False)
+            if not isinstance(stream, bool):
+                raise ValueError("'stream' must be a boolean.")
+
+            if stream and callable(getattr(server.engine, "iter_pcm_chunks", None)):
+                _handle_streaming_synthesis(
+                    conn,
+                    server.engine,
+                    text=text,
+                    voice=voice,
+                    rate=rate,
+                    volume=volume,
+                    pitch=pitch,
+                    language=language,
+                )
+                return
 
             wav_bytes, sample_rate, duration_s = server.engine.synthesize(
                 text=text,

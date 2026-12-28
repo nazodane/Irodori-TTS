@@ -148,7 +148,9 @@ cp speech_dispatcher/voices/*.wav ~/.config/irodori-tts-spd/voices/
 
 `irodori-generic.conf` では `sd_generic` 側の自動分割を止め（`GenericDelimiters "|"` と大きな `GenericMaxChunkLength`）、テキスト全体をデーモンへ渡します。既存環境では `install.sh` を再実行してモジュール設定を更新し、Speech Dispatcher を再起動してください。
 
-分割した各チャンクには同じボイスプロファイル（`voice_caption` / `ref_wav`、`style_caption`、`text_prefix` / `text_suffix`）と同じ話速（`rate` から計算した `duration_scale`）を適用し、乱数シードも全チャンクで共通にします（`seed` 未指定ならリクエスト開始時に1つ選んで再利用します）。音声は元の順に並べ、同じ段落内の文間には `0.3` 秒、段落間には `0.7` 秒の無音を挿入して1つの WAV として返します。
+分割した各チャンクには同じボイスプロファイル（`voice_caption` / `ref_wav`、`style_caption`、`text_prefix` / `text_suffix`）と同じ話速（`rate` から計算した `duration_scale`）を適用し、乱数シードも全チャンクで共通にします（`seed` 未指定ならリクエスト開始時に1つ選んで再利用します）。音声は元の順に並べ、同じ段落内の文間には `0.3` 秒、段落間には `0.7` 秒の無音を挿入します。
+
+`client.py` は標準出力へ書き出すとき（`sd_generic` からの通常の再生経路）、デーモンへ `stream: true` を付けて要求します。デーモンは登録済みボイスでは文ごとの長さ推定と合成を遅延実行し、最初のチャンクが合成でき次第、サイズ未確定の RIFF/WAVE ヘッダに続けて PCM を逐次送ります。`client.py` は受け取ったチャンクをそのまま `$PLAY_COMMAND` へフラッシュするため、全文の合成完了を待たずに最初の文から再生が始まり、次の文は前の文の再生中に並行して合成・追加されます。`--output` でファイルへ保存する場合や、ストリーム未対応のデーモンへ接続した場合は従来どおり完成した1つの WAV を返します。
 
 分割が必要なリクエストは登録済みのボイス名（`config.json` の `voices` のキー）を指定する必要があります。`voice` が `none`・未指定・未登録の名前で、かつ文や長さによる分割が発生する場合は `invalid_argument` エラーを返します。分割が不要な単文では従来どおり `default`（なければ先頭のボイス）へフォールバックします。
 

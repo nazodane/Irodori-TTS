@@ -10,9 +10,10 @@ import argparse
 import json
 import math
 import socket
+import struct
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 # Allow running directly as `python3 speech_dispatcher/client.py` from any cwd.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -50,6 +51,83 @@ def _read_header(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
     return header, leftover
 
 
+class _SocketReader:
+    """Buffered reader that preserves bytes arriving after a newline."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+
+    def readline(self, max_bytes: int = MAX_RESPONSE_HEADER_BYTES) -> bytes:
+        while True:
+            newline = self._buf.find(b"\n")
+            if newline != -1:
+                if newline > max_bytes:
+                    raise RuntimeError(f"Server response line exceeded {max_bytes} bytes.")
+                line = bytes(self._buf[:newline])
+                del self._buf[: newline + 1]
+                return line
+            if len(self._buf) > max_bytes:
+                raise RuntimeError(f"Server response line exceeded {max_bytes} bytes.")
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("Server closed connection before responding.")
+            self._buf.extend(chunk)
+
+    def read_some(self, count: int) -> bytes:
+        if self._buf:
+            out = bytes(self._buf[:count])
+            del self._buf[:count]
+            return out
+        return self._sock.recv(count)
+
+
+def _parse_header_line(line: bytes) -> dict[str, Any]:
+    try:
+        header = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid server response header: {exc}") from exc
+    if not isinstance(header, dict):
+        raise RuntimeError(f"Invalid server response header: {header!r}")
+    return header
+
+
+def _copy_exact(reader: _SocketReader, count: int, sink: BinaryIO) -> None:
+    remaining = count
+    while remaining:
+        chunk = reader.read_some(min(65536, remaining))
+        if not chunk:
+            raise RuntimeError(f"Truncated audio stream: {remaining} bytes missing.")
+        sink.write(chunk)
+        remaining -= len(chunk)
+
+
+def _streaming_wav_header(sample_rate: int, channels: int, sample_width: int = 2) -> bytes:
+    """Build a RIFF/WAVE header with unknown sizes for a continuous piped stream."""
+    if sample_rate <= 0 or channels <= 0 or sample_width <= 0:
+        raise ValueError("Streaming WAV geometry must be positive.")
+    block_align = channels * sample_width
+    byte_rate = sample_rate * block_align
+    unknown_size = 0xFFFFFFFF
+    return (
+        b"RIFF"
+        + struct.pack("<I", unknown_size)
+        + b"WAVEfmt "
+        + struct.pack(
+            "<IHHIIHH",
+            16,
+            1,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            sample_width * 8,
+        )
+        + b"data"
+        + struct.pack("<I", unknown_size)
+    )
+
+
 def send_request(
     socket_path: Path,
     payload: dict[str, Any],
@@ -83,6 +161,86 @@ def send_request(
                 )
             body.extend(chunk)
         return header, bytes(body[:content_length])
+
+
+def stream_request(
+    socket_path: Path,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 120.0,
+    sink: BinaryIO,
+) -> dict[str, Any]:
+    """Send a request and write audio to ``sink`` as each chunk arrives.
+
+    When the daemon supports streaming, ``sink`` receives one continuous WAV stream
+    (with unknown RIFF/data sizes) and each chunk is flushed immediately so the player
+    can start before the whole transcript is synthesized. Servers without streaming
+    support return the existing one-shot WAV response, which is also written to ``sink``.
+    """
+    socket_path = Path(socket_path).expanduser()
+    if not socket_path.exists():
+        raise FileNotFoundError(
+            f"Irodori-TTS daemon socket not found: {socket_path}\n"
+            "Start it with: python3 speech_dispatcher/server.py"
+        )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(socket_path))
+        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        reader = _SocketReader(sock)
+        header = _parse_header_line(reader.readline())
+        if not header.get("ok"):
+            raise RuntimeError(str(header.get("error", "Unknown server error")))
+
+        if not header.get("streaming"):
+            raw_length = header.get("content_length", 0)
+            if isinstance(raw_length, bool) or not isinstance(raw_length, int) or raw_length < 0:
+                raise RuntimeError(f"Invalid content_length in server response: {raw_length!r}")
+            _copy_exact(reader, raw_length, sink)
+            sink.flush()
+            return header
+
+        sample_rate = header.get("sample_rate")
+        channels = header.get("channels")
+        sample_width = header.get("sample_width", 2)
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+            raise RuntimeError(f"Invalid sample_rate in server stream header: {sample_rate!r}")
+        if isinstance(channels, bool) or not isinstance(channels, int) or channels <= 0:
+            raise RuntimeError(f"Invalid channels in server stream header: {channels!r}")
+        if sample_width != 2:
+            raise RuntimeError(
+                f"Unsupported sample_width in server stream header: {sample_width!r}"
+            )
+
+        wrote_header = False
+        while True:
+            frame = _parse_header_line(reader.readline())
+            if frame.get("ok") is False or frame.get("type") == "error":
+                raise RuntimeError(str(frame.get("error", "Unknown server error")))
+            kind = frame.get("type")
+            if kind == "chunk":
+                raw_length = frame.get("content_length")
+                if (
+                    isinstance(raw_length, bool)
+                    or not isinstance(raw_length, int)
+                    or raw_length < 0
+                ):
+                    raise RuntimeError(f"Invalid stream chunk length: {raw_length!r}")
+                if (
+                    frame.get("sample_rate", sample_rate) != sample_rate
+                    or frame.get("channels", channels) != channels
+                ):
+                    raise RuntimeError("Server stream changed audio format mid-stream.")
+                if not wrote_header:
+                    sink.write(_streaming_wav_header(sample_rate, channels, sample_width))
+                    wrote_header = True
+                _copy_exact(reader, raw_length, sink)
+                sink.flush()
+            elif kind == "done":
+                sink.flush()
+                return frame
+            else:
+                raise RuntimeError(f"Invalid server stream frame: {frame!r}")
 
 
 def _finite_float(value: str) -> float:
@@ -192,16 +350,15 @@ def main(argv: list[str] | None = None) -> int:
             "pitch": args.pitch,
             "language": args.language,
         }
-        _, wav_bytes = send_request(args.socket, payload, timeout=args.timeout)
-        if not wav_bytes:
-            return 0
-
         if args.output is not None:
+            _, wav_bytes = send_request(args.socket, payload, timeout=args.timeout)
+            if not wav_bytes:
+                return 0
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(wav_bytes)
         else:
-            sys.stdout.buffer.write(wav_bytes)
-            sys.stdout.buffer.flush()
+            payload["stream"] = True
+            stream_request(args.socket, payload, timeout=args.timeout, sink=sys.stdout.buffer)
         return 0
     except BrokenPipeError:
         return 0

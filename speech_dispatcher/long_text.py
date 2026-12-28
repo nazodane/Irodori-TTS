@@ -8,7 +8,7 @@ whitespace nearest their center while never cutting inside annotation tags.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 SENTENCE_PAUSE_SECONDS = 0.3
@@ -280,21 +280,24 @@ def split_sentence_once(text: str) -> tuple[str, str]:
     )
 
 
-def split_sentence_to_fit(text: str, *, too_long: Callable[[str], bool]) -> list[str]:
-    """Recursively split a sentence into the smallest ordered set of fitting halves."""
-    parts: list[str] = []
+def iter_sentence_to_fit(text: str, *, too_long: Callable[[str], bool]) -> Iterator[str]:
+    """Yield the smallest ordered set of fitting halves, predicting lazily."""
     stack = [text]
     while stack:
         current = stack.pop()
         if not current.strip():
             continue
         if not too_long(current):
-            parts.append(current)
+            yield current
             continue
         left, right = split_sentence_once(current)
         stack.append(right)
         stack.append(left)
-    return parts
+
+
+def split_sentence_to_fit(text: str, *, too_long: Callable[[str], bool]) -> list[str]:
+    """Recursively split a sentence into the smallest ordered set of fitting halves."""
+    return list(iter_sentence_to_fit(text, too_long=too_long))
 
 
 def split_text_for_synthesis(text: str, *, too_long: Callable[[str], bool]) -> list[TextChunk]:
