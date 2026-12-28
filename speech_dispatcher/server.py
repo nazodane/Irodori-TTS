@@ -12,6 +12,7 @@ import io
 import json
 import math
 import os
+import secrets
 import select
 import signal
 import socket
@@ -31,12 +32,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from speech_dispatcher.config import (  # noqa: E402
     ServerConfig,
+    VoiceProfile,
     apply_text_prefix,
     default_config_path,
     default_precision_for_device,
     default_socket_path,
     rate_to_duration_scale,
     volume_to_gain,
+)
+from speech_dispatcher.long_text import (  # noqa: E402
+    PARAGRAPH_PAUSE_SECONDS,
+    SENTENCE_PAUSE_SECONDS,
+    split_text_for_synthesis,
 )
 
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB safety cap per JSON command line.
@@ -64,6 +71,43 @@ def encode_pcm16_wav_bytes(audio_tensor: Any, sample_rate: int, gain: float = 1.
         wav_file.setframerate(int(sample_rate))
         wav_file.writeframes(raw)
     return buf.getvalue()
+
+
+def _join_audio_chunks(audios: list[Any], paragraph_indices: list[int], sample_rate: int) -> Any:
+    """Concatenate chunk audio, inserting the specified silence at sentence breaks."""
+    import torch
+
+    if not audios:
+        return torch.zeros((1, 0), dtype=torch.float32)
+    if len(audios) != len(paragraph_indices):
+        raise ValueError("Audio chunks and paragraph indices must have the same length.")
+
+    prepared = []
+    for audio in audios:
+        if audio.ndim == 1:
+            audio = audio.unsqueeze(0)
+        elif audio.ndim != 2:
+            raise ValueError(f"Expected mono/stereo chunk audio, got shape {tuple(audio.shape)}")
+        prepared.append(audio)
+
+    channels = int(prepared[0].shape[0])
+    dtype = prepared[0].dtype
+    device = prepared[0].device
+    parts = []
+    for index, (audio, paragraph) in enumerate(zip(prepared, paragraph_indices, strict=True)):
+        if int(audio.shape[0]) != channels:
+            raise ValueError("All audio chunks must have the same channel count.")
+        if index:
+            gap = (
+                PARAGRAPH_PAUSE_SECONDS
+                if paragraph != paragraph_indices[index - 1]
+                else SENTENCE_PAUSE_SECONDS
+            )
+            gap_samples = int(round(gap * sample_rate))
+            if gap_samples > 0:
+                parts.append(torch.zeros((channels, gap_samples), dtype=dtype, device=device))
+        parts.append(audio)
+    return torch.cat(parts, dim=-1)
 
 
 def _client_disconnected(sock: socket.socket) -> bool:
@@ -211,7 +255,8 @@ class SynthesisEngine:
         if config.warmup and config.warmup_text:
             print("[irodori-spd] Running warmup synthesis...", flush=True)
             t1 = time.monotonic()
-            self.synthesize(text=config.warmup_text, voice=None, rate=0.0, volume=100.0)
+            warmup_voice, _profile = config.resolve_voice(None)
+            self.synthesize(text=config.warmup_text, voice=warmup_voice, rate=0.0, volume=100.0)
             print(f"[irodori-spd] Warmup finished in {time.monotonic() - t1:.2f}s", flush=True)
 
     def describe(self) -> dict[str, Any]:
@@ -250,6 +295,80 @@ class SynthesisEngine:
             },
         }
 
+    def _sampling_request(
+        self,
+        *,
+        text: str,
+        profile: VoiceProfile,
+        duration_scale: float,
+        seed: int,
+    ) -> Any:
+        from irodori_tts.inference_runtime import SamplingRequest
+
+        return SamplingRequest(
+            text=text,
+            voice_caption=profile.voice_caption,
+            style_caption=profile.style_caption,
+            ref_wav=profile.ref_wav,
+            duration_scale=duration_scale,
+            seed=seed,
+            num_steps=self.config.num_steps,
+            t_schedule_mode=self.config.t_schedule_mode,
+            cfg_guidance_mode=self.config.cfg_guidance_mode,
+            cfg_scale_text=self.config.cfg_scale_text,
+            cfg_scale_speaker=self.config.cfg_scale_speaker,
+            cfg_scale_voice=self.config.cfg_scale_voice,
+            cfg_scale_style=self.config.cfg_scale_style,
+            rf_cuda_graph=self.config.rf_cuda_graph,
+            mf_cuda_graph=self.config.mf_cuda_graph,
+            trim_tail=self.config.trim_tail,
+            split_long_text=False,
+        )
+
+    def _count_text_tokens(self, text: str) -> int:
+        from irodori_tts.text_normalization import normalize_text
+
+        normalized = normalize_text(text, preserve_tags=True).strip()
+        if not normalized:
+            return 0
+        return int(self.runtime.tokenizer.encode(normalized).numel())
+
+    def _max_clip_seconds(self) -> float:
+        codec = self.runtime.codec
+        hop_length = int(codec.decode_hop_length)
+        sample_rate = int(codec.decode_sample_rate)
+        if hop_length <= 0 or sample_rate <= 0:
+            raise ValueError("Codec frame geometry must be positive.")
+        return float(self.runtime.defaults.max_clip_frames) * hop_length / float(sample_rate)
+
+    def _prepared_text_exceeds_limit(
+        self,
+        prepared_text: str,
+        *,
+        profile: VoiceProfile,
+        duration_scale: float,
+        seed: int,
+    ) -> bool:
+        if self._count_text_tokens(prepared_text) > int(self.runtime.defaults.max_text_len):
+            return True
+        req = self._sampling_request(
+            text=prepared_text,
+            profile=profile,
+            duration_scale=duration_scale,
+            seed=seed,
+        )
+        predicted_seconds = float(self.runtime.predict_seconds(req))
+        tolerance = 1.0 / float(self.runtime.codec.decode_sample_rate)
+        return predicted_seconds >= self._max_clip_seconds() - tolerance
+
+    def _is_registered_voice(self, voice: str | None) -> bool:
+        if voice is None:
+            return False
+        name = voice.strip()
+        if not name or name.lower() == "none":
+            return False
+        return name in self.config.voices
+
     def synthesize(
         self,
         *,
@@ -263,54 +382,96 @@ class SynthesisEngine:
     ) -> tuple[bytes, int, float]:
         del pitch, language
         voice_name, profile = self.config.resolve_voice(voice)
-        prepared_text = apply_text_prefix(text, profile.text_prefix, profile.text_suffix)
-        if not prepared_text:
+        if not apply_text_prefix(text, profile.text_prefix, profile.text_suffix):
             return b"", self.sample_rate, 0.0
-
         gain = volume_to_gain(volume)
         if gain <= 0.0:
             return b"", self.sample_rate, 0.0
 
         duration_scale = rate_to_duration_scale(rate, base_scale=profile.duration_scale)
+        effective_seed = profile.seed if profile.seed is not None else secrets.randbits(63)
+        limit_cache: dict[str, bool] = {}
 
-        from irodori_tts.inference_runtime import SamplingRequest
-
-        req = SamplingRequest(
-            text=prepared_text,
-            voice_caption=profile.voice_caption,
-            style_caption=profile.style_caption,
-            ref_wav=profile.ref_wav,
-            duration_scale=duration_scale,
-            seed=profile.seed,
-            num_steps=self.config.num_steps,
-            t_schedule_mode=self.config.t_schedule_mode,
-            cfg_guidance_mode=self.config.cfg_guidance_mode,
-            cfg_scale_text=self.config.cfg_scale_text,
-            cfg_scale_speaker=self.config.cfg_scale_speaker,
-            cfg_scale_voice=self.config.cfg_scale_voice,
-            cfg_scale_style=self.config.cfg_scale_style,
-            rf_cuda_graph=self.config.rf_cuda_graph,
-            mf_cuda_graph=self.config.mf_cuda_graph,
-            trim_tail=self.config.trim_tail,
-        )
+        def too_long(raw_text: str) -> bool:
+            prepared = apply_text_prefix(raw_text, profile.text_prefix, profile.text_suffix)
+            if not prepared:
+                return False
+            cached = limit_cache.get(prepared)
+            if cached is not None:
+                return cached
+            exceeds = self._prepared_text_exceeds_limit(
+                prepared,
+                profile=profile,
+                duration_scale=duration_scale,
+                seed=effective_seed,
+            )
+            limit_cache[prepared] = exceeds
+            return exceeds
 
         with self._lock:
             if conn is not None and _client_disconnected(conn):
                 print("[irodori-spd] Skipping cancelled request", flush=True)
                 return b"", self.sample_rate, 0.0
-            t0 = time.monotonic()
-            result = self.runtime.synthesize(req)
-            synth_ms = (time.monotonic() - t0) * 1000.0
+            chunks = split_text_for_synthesis(text, too_long=too_long)
+            if not chunks:
+                return b"", self.sample_rate, 0.0
+            if len(chunks) > 1 and not self._is_registered_voice(voice):
+                raise ValueError(
+                    "invalid_argument: splitting text requires a registered voice profile; "
+                    f"got voice={voice!r}."
+                )
 
-        wav_bytes = encode_pcm16_wav_bytes(result.audio, result.sample_rate, gain=gain)
-        duration_s = float(result.audio.shape[-1]) / float(result.sample_rate)
+            audios: list[Any] = []
+            paragraph_indices: list[int] = []
+            result_sample_rate: int | None = None
+            synth_ms = 0.0
+            for chunk_index, chunk in enumerate(chunks):
+                if chunk_index and conn is not None and _client_disconnected(conn):
+                    print("[irodori-spd] Skipping cancelled request", flush=True)
+                    return b"", self.sample_rate, 0.0
+                prepared = apply_text_prefix(chunk.text, profile.text_prefix, profile.text_suffix)
+                if not prepared:
+                    continue
+                req = self._sampling_request(
+                    text=prepared,
+                    profile=profile,
+                    duration_scale=duration_scale,
+                    seed=effective_seed,
+                )
+                t0 = time.monotonic()
+                result = self.runtime.synthesize(req)
+                synth_ms += (time.monotonic() - t0) * 1000.0
+                chunk_sample_rate = int(result.sample_rate)
+                if result_sample_rate is None:
+                    result_sample_rate = chunk_sample_rate
+                elif chunk_sample_rate != result_sample_rate:
+                    raise ValueError("Synthesized chunks returned different sample rates.")
+                audio = result.audio
+                if audio.ndim == 1:
+                    audio = audio.unsqueeze(0)
+                audios.append(audio)
+                paragraph_indices.append(chunk.paragraph)
+
+            if not audios or result_sample_rate is None:
+                return b"", self.sample_rate, 0.0
+            combined_audio = _join_audio_chunks(audios, paragraph_indices, result_sample_rate)
+            duration_s = float(combined_audio.shape[-1]) / float(result_sample_rate)
+            wav_bytes = encode_pcm16_wav_bytes(combined_audio, result_sample_rate, gain=gain)
+
+        if len(chunks) > 1:
+            print(
+                f"[irodori-spd] split text into {len(chunks)} chunks "
+                f"(sentence={SENTENCE_PAUSE_SECONDS:g}s, "
+                f"paragraph={PARAGRAPH_PAUSE_SECONDS:g}s pauses)",
+                flush=True,
+            )
         print(
-            f"[irodori-spd] voice={voice_name} chars={len(text)} "
+            f"[irodori-spd] voice={voice_name} chars={len(text)} chunks={len(audios)} "
             f"rate={rate:.0f} scale={duration_scale:.2f} vol={volume:.0f} "
             f"audio={duration_s:.2f}s synth={synth_ms:.0f}ms",
             flush=True,
         )
-        return wav_bytes, int(result.sample_rate), duration_s
+        return wav_bytes, result_sample_rate, duration_s
 
 
 class _RequestHandler(socketserver.BaseRequestHandler):

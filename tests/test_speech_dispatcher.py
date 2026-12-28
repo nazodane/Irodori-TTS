@@ -17,11 +17,13 @@ import threading
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import torch
 
-from speech_dispatcher import client, server
+from speech_dispatcher import client, long_text, server
 from speech_dispatcher.config import (
     ServerConfig,
     VoiceProfile,
@@ -397,6 +399,246 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertAlmostEqual(samples[1], round(0.25 * 32767), delta=1)
         self.assertAlmostEqual(samples[2], round(-0.25 * 32767), delta=1)
         self.assertEqual(samples[3], 32767)
+
+
+class LongTextSplittingTests(unittest.TestCase):
+    def test_segments_paragraphs_and_sentence_delimiters(self) -> None:
+        text = "一文目。二文目？三文目！\n\nFourth. Fifth? 3.14 stays! End. NoSplit.Word"
+        chunks = long_text.segment_text(text)
+        self.assertEqual(
+            [chunk.text for chunk in chunks],
+            [
+                "一文目。",
+                "二文目？",
+                "三文目！",
+                "Fourth.",
+                "Fifth?",
+                "3.14 stays!",
+                "End.",
+                "NoSplit.Word",
+            ],
+        )
+        self.assertEqual(
+            [chunk.paragraph for chunk in chunks],
+            [0, 0, 0, 1, 1, 1, 1, 1],
+        )
+
+        punctuation = long_text.segment_text("A.B!C? D")
+        self.assertEqual(
+            [chunk.text for chunk in punctuation],
+            ["A.B!C?", "D"],
+        )
+
+    def test_segmentation_never_splits_inside_tags(self) -> None:
+        text = (
+            "[笑い]こんにちは。[whisper。]秘密。\n"
+            "<whisper>秘密。本当？</whisper>次の文。\n"
+            "<soft>「秘密。」</soft>続き。"
+        )
+        chunks = long_text.segment_text(text)
+        self.assertEqual(
+            [(chunk.text, chunk.paragraph) for chunk in chunks],
+            [
+                ("[笑い]こんにちは。", 0),
+                ("[whisper。]秘密。", 0),
+                ("<whisper>秘密。本当？</whisper>", 1),
+                ("次の文。", 1),
+                ("<soft>「秘密。」</soft>", 2),
+                ("続き。", 2),
+            ],
+        )
+        newline_in_tag = long_text.segment_text("前 [途中\n改行] 後")
+        self.assertEqual(
+            [(chunk.text, chunk.paragraph) for chunk in newline_in_tag],
+            [("前 [途中\n改行] 後", 0)],
+        )
+
+    def test_overlong_sentence_splits_at_comma_then_whitespace(self) -> None:
+        self.assertEqual(
+            long_text.split_sentence_once("a、b、c、d、e"),
+            ("a、b、c、", "d、e"),
+        )
+        self.assertEqual(
+            long_text.split_sentence_once("one two three four"),
+            ("one two", "three four"),
+        )
+        self.assertEqual(
+            long_text.split_sentence_once("あ[笑い。]い、う"),
+            ("あ[笑い。]い、", "う"),
+        )
+        with self.assertRaisesRegex(ValueError, "no unprotected comma or whitespace"):
+            long_text.split_sentence_once("あいうえおかきくけこ")
+        with self.assertRaisesRegex(ValueError, "no unprotected comma or whitespace"):
+            long_text.split_sentence_once("<whisper>one two three</whisper>")
+
+    def test_split_to_fit_repeats_center_splits(self) -> None:
+        chunks = long_text.split_text_for_synthesis(
+            "あいうえお、かきくけこ、さしすせそ。",
+            too_long=lambda text: len(text) > 10,
+        )
+        self.assertEqual(
+            [(chunk.text, chunk.paragraph) for chunk in chunks],
+            [
+                ("あいうえお、", 0),
+                ("かきくけこ、", 0),
+                ("さしすせそ。", 0),
+            ],
+        )
+
+
+class _FakeLongTextTokenizer:
+    def encode(self, text: str) -> torch.Tensor:
+        return torch.ones((len(text),), dtype=torch.long)
+
+
+class _FakeLongTextRuntime:
+    def __init__(
+        self,
+        *,
+        max_text_len: int = 1000,
+        max_clip_frames: int = 100,
+        seconds_per_char: float = 0.01,
+        sample_rate: int = 100,
+        audio_samples: int = 5,
+    ) -> None:
+        self.defaults = SimpleNamespace(
+            max_text_len=max_text_len,
+            max_clip_frames=max_clip_frames,
+        )
+        self.codec = SimpleNamespace(
+            decode_hop_length=1,
+            decode_sample_rate=sample_rate,
+            sample_rate=sample_rate,
+        )
+        self.tokenizer = _FakeLongTextTokenizer()
+        self.seconds_per_char = seconds_per_char
+        self.audio_samples = audio_samples
+        self.predict_calls: list[str] = []
+        self.requests: list[object] = []
+
+    def predict_seconds(self, req: Any) -> float:
+        text = str(req.text)
+        self.predict_calls.append(text)
+        return len(text) * self.seconds_per_char
+
+    def synthesize(self, req: Any):
+        self.requests.append(req)
+        index = len(self.requests)
+        audio = torch.full((1, self.audio_samples), 0.1 * index, dtype=torch.float32)
+        return SimpleNamespace(
+            audio=audio,
+            sample_rate=self.codec.sample_rate,
+            used_seed=req.seed,
+        )
+
+
+def _make_long_text_engine(
+    runtime: _FakeLongTextRuntime,
+    config: ServerConfig | None = None,
+) -> server.SynthesisEngine:
+    if config is None:
+        config = ServerConfig.from_dict(
+            {
+                "voices": {
+                    "default": {},
+                    "calm_female": {
+                        "voice_caption": "落ち着いた女性",
+                        "style_caption": "steady narration",
+                        "duration_scale": 1.1,
+                    },
+                }
+            }
+        )
+    engine = server.SynthesisEngine.__new__(server.SynthesisEngine)
+    engine.config = config
+    engine._lock = threading.Lock()
+    engine.runtime = runtime  # type: ignore[assignment]
+    engine.sample_rate = runtime.codec.sample_rate
+    return engine
+
+
+class LongTextSynthesisTests(unittest.TestCase):
+    def test_join_audio_chunks_inserts_sentence_and_paragraph_pauses(self) -> None:
+        audios = [
+            torch.tensor([[1.0, 1.0]]),
+            torch.tensor([[2.0, 2.0]]),
+            torch.tensor([[3.0, 3.0]]),
+        ]
+        joined = server._join_audio_chunks(audios, [0, 0, 1], sample_rate=10)
+        self.assertEqual(joined.shape, (1, 16))
+        values = joined[0].tolist()
+        self.assertEqual(values[:2], [1.0, 1.0])
+        self.assertEqual(values[2:5], [0.0, 0.0, 0.0])
+        self.assertEqual(values[5:7], [2.0, 2.0])
+        self.assertEqual(values[7:14], [0.0] * 7)
+        self.assertEqual(values[14:16], [3.0, 3.0])
+
+    def test_splits_sentences_reuses_seed_style_and_speed_and_concatenates(self) -> None:
+        runtime = _FakeLongTextRuntime()
+        engine = _make_long_text_engine(runtime)
+        with patch("speech_dispatcher.server.secrets.randbits", return_value=1234):
+            wav_bytes, sample_rate, duration = engine.synthesize(
+                text="一。二。\n三。",
+                voice="calm_female",
+                rate=25,
+                volume=100,
+            )
+
+        self.assertEqual(sample_rate, 100)
+        self.assertAlmostEqual(duration, (5 * 3 + 30 + 70) / 100.0)
+        self.assertEqual(len(runtime.requests), 3)
+        self.assertEqual([req.text for req in runtime.requests], ["一。", "二。", "三。"])
+        expected_scale = rate_to_duration_scale(25, base_scale=1.1)
+        for req in runtime.requests:
+            self.assertEqual(req.voice_caption, "落ち着いた女性")
+            self.assertEqual(req.style_caption, "steady narration")
+            self.assertEqual(req.seed, 1234)
+            self.assertAlmostEqual(req.duration_scale, expected_scale)
+            self.assertFalse(req.split_long_text)
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 100)
+            self.assertEqual(wf.getnframes(), 115)
+
+    def test_overlong_sentence_splits_by_token_limit_with_reused_seed(self) -> None:
+        runtime = _FakeLongTextRuntime(max_text_len=10, seconds_per_char=0.001)
+        engine = _make_long_text_engine(runtime)
+        wav_bytes, _sample_rate, duration = engine.synthesize(
+            text="あいうえお、かきくけこ。",
+            voice="default",
+            volume=100,
+        )
+        self.assertEqual(
+            [req.text for req in runtime.requests],
+            ["あいうえお、", "かきくけこ。"],
+        )
+        self.assertEqual(runtime.requests[0].seed, runtime.requests[1].seed)
+        self.assertIsNotNone(runtime.requests[0].seed)
+        self.assertAlmostEqual(duration, (5 * 2 + 30) / 100.0)
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getnframes(), 40)
+
+    def test_overlong_sentence_splits_by_audio_limit_at_whitespace(self) -> None:
+        runtime = _FakeLongTextRuntime(seconds_per_char=0.15)
+        engine = _make_long_text_engine(runtime)
+        _wav_bytes, _sample_rate, duration = engine.synthesize(
+            text="abc def",
+            voice="default",
+            volume=100,
+        )
+        self.assertEqual([req.text for req in runtime.requests], ["abc", "def"])
+        self.assertAlmostEqual(duration, (5 * 2 + 30) / 100.0)
+
+    def test_split_requires_registered_voice_but_single_sentence_keeps_fallback(self) -> None:
+        runtime = _FakeLongTextRuntime()
+        engine = _make_long_text_engine(runtime)
+        for voice in (None, "none", "unknown"):
+            with self.subTest(voice=voice):
+                with self.assertRaisesRegex(ValueError, "invalid_argument"):
+                    engine.synthesize(text="一。二。", voice=voice, volume=100)
+        self.assertEqual(runtime.requests, [])
+
+        engine.synthesize(text="一文だけ。", voice=None, volume=100)
+        self.assertEqual([req.text for req in runtime.requests], ["一文だけ。"])
 
 
 class ReaderAppHelperTests(unittest.TestCase):
