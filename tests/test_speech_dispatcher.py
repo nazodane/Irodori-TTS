@@ -388,6 +388,29 @@ class ConfigAndMappingTests(unittest.TestCase):
             if profile.text_prefix.startswith("<soft>"):
                 self.assertTrue(profile.text_suffix.endswith("</soft>"), name)
 
+    def test_cuda_allocator_default_preserves_override(self) -> None:
+        with patch.dict(os.environ, {"PYTORCH_CUDA_ALLOC_CONF": ""}):
+            server._configure_cuda_allocator()
+            self.assertEqual(os.environ["PYTORCH_CUDA_ALLOC_CONF"], "expandable_segments:True")
+        with patch.dict(os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}):
+            server._configure_cuda_allocator()
+            self.assertEqual(os.environ["PYTORCH_CUDA_ALLOC_CONF"], "max_split_size_mb:128")
+
+    def test_release_cuda_cache_skips_non_cuda_runtime(self) -> None:
+        cpu_runtime = SimpleNamespace(
+            model_device=SimpleNamespace(type="cpu"),
+            codec_device=SimpleNamespace(type="cpu"),
+        )
+        cuda_runtime = SimpleNamespace(
+            model_device=SimpleNamespace(type="cuda"),
+            codec_device=SimpleNamespace(type="cuda"),
+        )
+        with patch.object(torch.cuda, "empty_cache") as empty_cache:
+            server._release_cuda_cache(cpu_runtime)
+            empty_cache.assert_not_called()
+            server._release_cuda_cache(cuda_runtime)
+            empty_cache.assert_called_once_with()
+
     def test_encode_pcm16_wav_bytes_applies_gain_and_clips(self) -> None:
         audio = torch.tensor([[0.0, 0.5, -0.5, 2.0]], dtype=torch.float32)
         wav_bytes = server.encode_pcm16_wav_bytes(audio, 48000, gain=0.5)
@@ -641,6 +664,33 @@ class LongTextSynthesisTests(unittest.TestCase):
 
         engine.synthesize(text="一文だけ。", voice=None, volume=100)
         self.assertEqual([req.text for req in runtime.requests], ["一文だけ。"])
+
+    def test_releases_cuda_cache_after_each_prediction_and_chunk(self) -> None:
+        runtime = _FakeLongTextRuntime(seconds_per_char=0.001)
+        runtime.model_device = SimpleNamespace(type="cuda")
+        runtime.codec_device = SimpleNamespace(type="cuda")
+        engine = _make_long_text_engine(runtime)
+        with patch.object(torch.cuda, "empty_cache") as empty_cache:
+            engine.synthesize(text="一。二。", voice="default", volume=100)
+        self.assertEqual(empty_cache.call_count, 4)
+
+    def test_releases_cuda_cache_when_synthesis_fails(self) -> None:
+        runtime = _FakeLongTextRuntime(seconds_per_char=0.001)
+        runtime.model_device = SimpleNamespace(type="cuda")
+        runtime.codec_device = SimpleNamespace(type="cuda")
+
+        def fail(_req: Any):
+            raise RuntimeError("CUDA out of memory")
+
+        runtime.synthesize = fail  # type: ignore[method-assign]
+        engine = _make_long_text_engine(runtime)
+        with (
+            patch.object(torch.cuda, "empty_cache") as empty_cache,
+            self.assertRaisesRegex(RuntimeError, "CUDA out of memory"),
+        ):
+            engine.synthesize(text="一文だけ。", voice="default", volume=100)
+        # One release for the limit prediction and one even though synthesis failed.
+        self.assertEqual(empty_cache.call_count, 2)
 
 
 class ReaderAppHelperTests(unittest.TestCase):

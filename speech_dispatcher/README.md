@@ -152,6 +152,8 @@ cp speech_dispatcher/voices/*.wav ~/.config/irodori-tts-spd/voices/
 
 分割が必要なリクエストは登録済みのボイス名（`config.json` の `voices` のキー）を指定する必要があります。`voice` が `none`・未指定・未登録の名前で、かつ文や長さによる分割が発生する場合は `invalid_argument` エラーを返します。分割が不要な単文では従来どおり `default`（なければ先頭のボイス）へフォールバックします。
 
+長文を多数のチャンクに分けて連続合成すると、チャンクごとに長さが違うため PyTorch の CUDA キャッシュが断片化し、VRAM 不足になることがあります。`server.py` は起動時に `PYTORCH_CUDA_ALLOC_CONF` が未設定なら `expandable_segments:True` を設定し（既存の値を上書きしません）、文ごとの長さ推定とチャンク合成の後に未使用の CUDA キャッシュを解放します。それでも VRAM が足りない場合は、`config.json` で `low_vram: true` にするか、`--low-vram` や `--no-rf-cuda-graph`（MeanFlow では `--no-mf-cuda-graph`）を付けて起動してください。
+
 ## GTK4 リーダー（`app.py`）
 
 `python3-speechd` と GTK4 が入っている環境で起動します。

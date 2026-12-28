@@ -50,6 +50,36 @@ MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB safety cap per JSON command line.
 CLIENT_IO_TIMEOUT = 30.0
 
 
+def _configure_cuda_allocator() -> None:
+    """Prevent fragmentation across the variable shapes of long-text chunks.
+
+    PyTorch reads this setting when CUDA is initialized, so it must be set before torch
+    is first imported. A user-supplied value is left untouched.
+    """
+    if not os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+
+_configure_cuda_allocator()
+
+
+def _release_cuda_cache(runtime: Any) -> None:
+    """Return unused CUDA allocator blocks to the driver after a synthesis step.
+
+    The daemon is long-lived and synthesizes chunks of different lengths back to back.
+    Without this, cached blocks that cannot satisfy the next chunk's shape stay reserved
+    while new allocations fail. Live weights and CUDA graph state are unaffected.
+    """
+    if not any(
+        getattr(getattr(runtime, attribute, None), "type", None) == "cuda"
+        for attribute in ("model_device", "codec_device")
+    ):
+        return
+    import torch
+
+    torch.cuda.empty_cache()
+
+
 def encode_pcm16_wav_bytes(audio_tensor: Any, sample_rate: int, gain: float = 1.0) -> bytes:
     """Encode a (channels, samples) float tensor into PCM_16 WAV bytes in memory."""
     import torch
@@ -357,7 +387,10 @@ class SynthesisEngine:
             duration_scale=duration_scale,
             seed=seed,
         )
-        predicted_seconds = float(self.runtime.predict_seconds(req))
+        try:
+            predicted_seconds = float(self.runtime.predict_seconds(req))
+        finally:
+            _release_cuda_cache(self.runtime)
         tolerance = 1.0 / float(self.runtime.codec.decode_sample_rate)
         return predicted_seconds >= self._max_clip_seconds() - tolerance
 
@@ -439,8 +472,11 @@ class SynthesisEngine:
                     seed=effective_seed,
                 )
                 t0 = time.monotonic()
-                result = self.runtime.synthesize(req)
-                synth_ms += (time.monotonic() - t0) * 1000.0
+                try:
+                    result = self.runtime.synthesize(req)
+                finally:
+                    synth_ms += (time.monotonic() - t0) * 1000.0
+                    _release_cuda_cache(self.runtime)
                 chunk_sample_rate = int(result.sample_rate)
                 if result_sample_rate is None:
                     result_sample_rate = chunk_sample_rate
