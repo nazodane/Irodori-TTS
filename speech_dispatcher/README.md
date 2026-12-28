@@ -173,6 +173,8 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 
 終了時の設定（モジュール・言語・音声・速度・高さ・音量・句読点・スペリング・SSML）は `~/.config/irodori-tts-spd/reader-state.json` に保存され、次回起動時に読み込まれます。CLI で明示した値は保存値より優先され、保存値がない項目だけ Speech Dispatcher の現在値を使います。保存先は `--state-file PATH` で変更でき、`--no-state` で読み書きを無効にできます。環境変数 `IRODORI_SPD_READER_STATE` でも保存先を指定できます。保存ファイルが壊れている場合はエラーを表示しつつ、Speech Dispatcher の現在値で起動します。
 
+「サービス管理」を開くと、`speech-dispatcher.service` と `irodori-tts-spd.service` の状態（稼働中・停止・失敗・未インストールなど）を確認し、開始・停止・再起動できます。操作は `systemctl --user` で行い、Speech Dispatcher の停止時はソケット経由の自動再起動を防ぐため `speech-dispatcher.socket` も停止します。Speech Dispatcher を開始・再起動した後はアプリが自動的に再接続します。`irodori-tts-spd.service` は `install.sh --systemd` で配置したユニットが対象で、未配置の場合は「未インストール」と表示されます。systemd のユーザーインスタンスに接続できない環境では状態取得エラーを表示します。
+
 ## パラメータ対応
 
 | Speech Dispatcher | 範囲（既定値） | Irodori-TTS での挙動 |

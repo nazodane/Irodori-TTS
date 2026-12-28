@@ -12,8 +12,11 @@ import argparse
 import contextlib
 import json
 import os
+import subprocess
 import sys
-from collections.abc import Iterable, Iterator
+import threading
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +48,9 @@ DEFAULT_RATE = 0
 DEFAULT_PITCH = 0
 DEFAULT_VOLUME = 100
 DEFAULT_LANGUAGES = ("ja", "en")
+SPEECH_DISPATCHER_SERVICE_UNIT = "speech-dispatcher.service"
+SPEECH_DISPATCHER_SOCKET_UNIT = "speech-dispatcher.socket"
+IRODORI_SERVICE_UNIT = "irodori-tts-spd.service"
 READER_STATE_FILENAME = "reader-state.json"
 READER_STATE_KEYS = frozenset(
     {
@@ -261,6 +267,167 @@ def save_reader_state(path: Path | str, state: dict[str, Any]) -> None:
             tmp_path.unlink()
 
 
+@dataclass(frozen=True)
+class ManagedService:
+    """A systemd --user service exposed in the reader window."""
+
+    unit: str
+    label: str
+    stop_units: tuple[str, ...] = ()
+
+    def stop_targets(self) -> tuple[str, ...]:
+        return self.stop_units or (self.unit,)
+
+
+SPEECH_DISPATCHER_SERVICE = ManagedService(
+    unit=SPEECH_DISPATCHER_SERVICE_UNIT,
+    label="Speech Dispatcher",
+    # The user socket can reactivate the daemon after a plain service stop; stop both
+    # when the user explicitly asks for the daemon to stop.
+    stop_units=(SPEECH_DISPATCHER_SERVICE_UNIT, SPEECH_DISPATCHER_SOCKET_UNIT),
+)
+IRODORI_SERVICE = ManagedService(
+    unit=IRODORI_SERVICE_UNIT,
+    label="Irodori-TTS デーモン",
+)
+MANAGED_SERVICES = (SPEECH_DISPATCHER_SERVICE, IRODORI_SERVICE)
+SERVICE_ACTIONS = frozenset({"start", "stop", "restart"})
+
+ACTIVE_STATE_LABELS = {
+    "active": "稼働中",
+    "activating": "起動中",
+    "deactivating": "停止中",
+    "inactive": "停止",
+    "failed": "失敗",
+    "reloading": "再読み込み中",
+}
+UNIT_FILE_STATE_LABELS = {
+    "enabled": "有効",
+    "disabled": "無効",
+    "static": "固定",
+    "masked": "無効化",
+    "indirect": "間接",
+    "generated": "自動生成",
+    "transient": "一時的",
+}
+
+
+@dataclass(frozen=True)
+class ServiceStatus:
+    """State reported by ``systemctl --user show`` for one unit."""
+
+    unit: str
+    load_state: str
+    active_state: str
+    sub_state: str
+    unit_file_state: str
+
+
+def describe_service_status(status: ServiceStatus) -> str:
+    """Render a service state for the Japanese reader UI."""
+    if status.load_state == "not-found":
+        return "未インストール (ユニットが見つかりません)"
+    if status.load_state == "error":
+        return "ユニット読み込みエラー"
+    if status.load_state == "masked":
+        return "無効化されています (masked)"
+    state = ACTIVE_STATE_LABELS.get(status.active_state, status.active_state or "不明")
+    detail = status.active_state or "unknown"
+    if status.sub_state and status.sub_state != status.active_state:
+        detail = f"{detail}/{status.sub_state}"
+    text = f"{state} ({detail})"
+    file_state = UNIT_FILE_STATE_LABELS.get(status.unit_file_state)
+    if file_state:
+        text += f"・自動起動: {file_state}"
+    return text
+
+
+def _run_systemctl_user(
+    args: Sequence[str],
+    *,
+    runner: Callable[..., Any],
+    timeout: float,
+) -> str:
+    command = ["systemctl", "--user", *args]
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    try:
+        proc = runner(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "systemctl が見つかりません。systemd が利用可能か確認してください。"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"systemctl --user がタイムアウトしました: {' '.join(args)}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"systemctl を実行できません: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if not detail:
+            detail = f"終了コード {proc.returncode}"
+        raise RuntimeError(detail)
+    return str(proc.stdout or "").strip()
+
+
+def query_service_status(
+    unit: str,
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+) -> ServiceStatus:
+    """Read LoadState/ActiveState/SubState/UnitFileState for a user unit."""
+    stdout = _run_systemctl_user(
+        [
+            "show",
+            "--property=LoadState,ActiveState,SubState,UnitFileState",
+            "--no-pager",
+            "--",
+            unit,
+        ],
+        runner=runner or subprocess.run,
+        timeout=timeout,
+    )
+    values: dict[str, str] = {}
+    for line in stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            values[key.strip()] = value.strip()
+    if "LoadState" not in values:
+        raise RuntimeError(f"systemctl show の出力を解析できません: {unit}")
+    return ServiceStatus(
+        unit=unit,
+        load_state=values.get("LoadState", ""),
+        active_state=values.get("ActiveState", ""),
+        sub_state=values.get("SubState", ""),
+        unit_file_state=values.get("UnitFileState", ""),
+    )
+
+
+def run_service_action(
+    action: str,
+    service: ManagedService,
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Start, stop, or restart a managed service using ``systemctl --user``."""
+    if action not in SERVICE_ACTIONS:
+        raise ValueError(f"Unknown service action: {action!r}")
+    units = service.stop_targets() if action == "stop" else (service.unit,)
+    return _run_systemctl_user(
+        [action, *units],
+        runner=runner or subprocess.run,
+        timeout=timeout,
+    )
+
+
 def _ssip_range(value: str) -> int:
     try:
         parsed = int(value)
@@ -325,6 +492,9 @@ class ReaderWindow(_WindowBase):
         self._updating = False
         self._closing = False
         self._connected = False
+        self._service_busy: set[str] = set()
+        self._service_status: dict[str, ServiceStatus] = {}
+        self._service_widgets: dict[str, dict[str, Any]] = {}
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_margin_top(18)
@@ -436,6 +606,11 @@ class ReaderWindow(_WindowBase):
         self.cancel_button = self._add_button(actions, "⏹ すべて停止", self.on_cancel)
         self.refresh_button = self._add_button(actions, "↻ 再接続・再取得", self.on_refresh)
 
+        self.service_expander = Gtk.Expander(label="サービス管理")
+        self.service_expander.set_expanded(False)
+        root.append(self.service_expander)
+        self._build_service_controls(self.service_expander)
+
         self.count_label = Gtk.Label(label="")
         self.count_label.set_xalign(0)
         root.append(self.count_label)
@@ -451,6 +626,7 @@ class ReaderWindow(_WindowBase):
         self.connect("close-request", self.on_close)
         self._install_shortcuts()
         self.connect_dispatcher()
+        self.refresh_services()
 
     # ------------------------------------------------------------------ UI helpers
 
@@ -511,6 +687,171 @@ class ReaderWindow(_WindowBase):
         box.append(button)
         return button
 
+    def _build_service_controls(self, expander: Any) -> None:
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        container.set_margin_top(8)
+        expander.set_child(container)
+        for index, service in enumerate(MANAGED_SERVICES):
+            if index:
+                container.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+            group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            container.append(group)
+
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            group.append(header)
+            title = Gtk.Label(label=f"{service.label} ({service.unit})", xalign=0)
+            title.add_css_class("heading")
+            title.set_hexpand(True)
+            header.append(title)
+            refresh_button = Gtk.Button(label="↻ 状態更新")
+            refresh_button.connect(
+                "clicked", lambda _button, item=service: self.refresh_service(item)
+            )
+            header.append(refresh_button)
+
+            status_label = Gtk.Label(label="状態を確認中…", xalign=0)
+            status_label.set_wrap(True)
+            status_label.set_selectable(True)
+            group.append(status_label)
+
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            group.append(buttons)
+            action_buttons: dict[str, Any] = {}
+            for action, label in (("start", "開始"), ("stop", "停止"), ("restart", "再起動")):
+                button = Gtk.Button(label=label)
+                button.connect(
+                    "clicked",
+                    lambda _button, item=service, act=action: self.on_service_action(item, act),
+                )
+                buttons.append(button)
+                action_buttons[action] = button
+
+            self._service_widgets[service.unit] = {
+                "status": status_label,
+                "refresh": refresh_button,
+                **action_buttons,
+            }
+
+    def _set_service_buttons_sensitive(self, service: ManagedService, *, enabled: bool) -> None:
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return
+        for name, widget in widgets.items():
+            if name != "status":
+                widget.set_sensitive(enabled)
+
+    def refresh_services(self) -> None:
+        for service in MANAGED_SERVICES:
+            self.refresh_service(service)
+
+    def refresh_service(self, service: ManagedService) -> None:
+        self._start_service_task(service, "status")
+
+    def on_service_action(self, service: ManagedService, action: str) -> None:
+        if action not in SERVICE_ACTIONS:
+            return
+        self._start_service_task(service, action)
+
+    def _start_service_task(self, service: ManagedService, action: str) -> None:
+        if self._closing or service.unit in self._service_busy:
+            return
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return
+        self._service_busy.add(service.unit)
+        self._set_service_buttons_sensitive(service, enabled=False)
+        if action == "status":
+            widgets["status"].set_text("状態を確認中…")
+        else:
+            labels = {"start": "開始", "stop": "停止", "restart": "再起動"}
+            widgets["status"].set_text(f"{labels[action]}を実行中…")
+        thread = threading.Thread(
+            target=self._service_worker,
+            args=(service, action),
+            name=f"speech-service-{action}-{service.unit}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _service_worker(self, service: ManagedService, action: str) -> None:
+        action_error: str | None = None
+        if action != "status":
+            try:
+                run_service_action(action, service)
+            except Exception as exc:
+                action_error = str(exc)
+        status: ServiceStatus | None = None
+        status_error: str | None = None
+        try:
+            status = query_service_status(service.unit)
+        except Exception as exc:
+            status_error = str(exc)
+        if GLib is not None and not self._closing:
+            GLib.idle_add(
+                self._service_task_done,
+                service,
+                action,
+                status,
+                action_error,
+                status_error,
+            )
+
+    def _service_task_done(
+        self,
+        service: ManagedService,
+        action: str,
+        status: ServiceStatus | None,
+        action_error: str | None,
+        status_error: str | None,
+    ) -> bool:
+        if self._closing:
+            return False
+        self._service_busy.discard(service.unit)
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None:
+            return False
+        widgets["refresh"].set_sensitive(True)
+        if status is not None:
+            self._service_status[service.unit] = status
+            widgets["status"].set_text(describe_service_status(status))
+            widgets["status"].set_tooltip_text(
+                f"{service.unit}: {status.load_state}/{status.active_state}/{status.sub_state}"
+            )
+            can_control = status.load_state not in {"not-found", "masked"}
+            for name in SERVICE_ACTIONS:
+                widgets[name].set_sensitive(can_control)
+        else:
+            widgets["status"].set_text(f"状態取得エラー: {status_error}")
+            widgets["status"].set_tooltip_text(str(status_error))
+            for name in SERVICE_ACTIONS:
+                widgets[name].set_sensitive(False)
+
+        if action == "status":
+            if status_error:
+                self._set_status(f"{service.label} の状態取得に失敗しました: {status_error}")
+            return False
+
+        action_label = {"start": "開始", "stop": "停止", "restart": "再起動"}[action]
+        if action_error:
+            self._set_status(f"{service.label} の{action_label}に失敗しました: {action_error}")
+            return False
+
+        if service.unit == SPEECH_DISPATCHER_SERVICE.unit:
+            if action == "stop":
+                self._close_client()
+                self._clear_dispatcher_state(connecting=False)
+                self._set_connected(False)
+                self._set_status("Speech Dispatcher サービスを停止しました。")
+            else:
+                self.connect_dispatcher()
+        else:
+            self._set_status(f"{service.label} を{action_label}しました。")
+        if status_error:
+            self._set_status(
+                f"{service.label} の状態取得に失敗しました: {status_error}", append=True
+            )
+        return False
+
     def _install_shortcuts(self) -> None:
         controller = Gtk.EventControllerKey()
         controller.connect("key-pressed", self.on_key_pressed)
@@ -534,7 +875,11 @@ class ReaderWindow(_WindowBase):
         ):
             button.set_sensitive(connected)
 
-    def _set_status(self, text: str) -> None:
+    def _set_status(self, text: str, *, append: bool = False) -> None:
+        if append:
+            current = self.status.get_text()
+            if current:
+                text = f"{current}\n{text}"
         self.status.set_text(text)
 
     @contextlib.contextmanager
@@ -839,6 +1184,7 @@ class ReaderWindow(_WindowBase):
 
     def on_refresh(self, _button: Any) -> None:
         self.connect_dispatcher()
+        self.refresh_services()
 
     def on_module_changed(self, dropdown: Any, _pspec: Any) -> None:
         if self._updating or self.client is None or not self.modules:

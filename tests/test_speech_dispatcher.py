@@ -908,6 +908,117 @@ class ReaderAppHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid reader state file"):
                 reader_app.load_reader_state(path)
 
+    def test_service_status_query_parses_and_formats_state(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def runner(command: list[str], **kwargs: Any):
+            calls.append((command, kwargs))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "LoadState=loaded\n"
+                    "ActiveState=active\n"
+                    "SubState=running\n"
+                    "UnitFileState=enabled\n"
+                ),
+                stderr="",
+            )
+
+        status = reader_app.query_service_status("speech-dispatcher.service", runner=runner)
+        self.assertEqual(status.unit, "speech-dispatcher.service")
+        self.assertEqual(
+            (status.load_state, status.active_state, status.sub_state, status.unit_file_state),
+            ("loaded", "active", "running", "enabled"),
+        )
+        self.assertEqual(
+            reader_app.describe_service_status(status),
+            "稼働中 (active/running)・自動起動: 有効",
+        )
+        command, kwargs = calls[0]
+        self.assertEqual(
+            command,
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "--property=LoadState,ActiveState,SubState,UnitFileState",
+                "--no-pager",
+                "--",
+                "speech-dispatcher.service",
+            ],
+        )
+        self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+
+        missing = reader_app.ServiceStatus(
+            "irodori-tts-spd.service", "not-found", "inactive", "dead", ""
+        )
+        self.assertEqual(
+            reader_app.describe_service_status(missing),
+            "未インストール (ユニットが見つかりません)",
+        )
+        failed = reader_app.ServiceStatus(
+            "speech-dispatcher.service", "loaded", "failed", "failed", "static"
+        )
+        self.assertEqual(
+            reader_app.describe_service_status(failed),
+            "失敗 (failed)・自動起動: 固定",
+        )
+
+    def test_service_actions_build_systemctl_commands(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        commands: list[list[str]] = []
+
+        def runner(command: list[str], **kwargs: Any):
+            del kwargs
+            commands.append(command)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        reader_app.run_service_action("start", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner)
+        reader_app.run_service_action("stop", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner)
+        reader_app.run_service_action("restart", reader_app.IRODORI_SERVICE, runner=runner)
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "--user", "start", "speech-dispatcher.service"],
+                [
+                    "systemctl",
+                    "--user",
+                    "stop",
+                    "speech-dispatcher.service",
+                    "speech-dispatcher.socket",
+                ],
+                ["systemctl", "--user", "restart", "irodori-tts-spd.service"],
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown service action"):
+            reader_app.run_service_action("enable", reader_app.IRODORI_SERVICE, runner=runner)
+
+    def test_service_action_reports_systemctl_errors(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        def failing_runner(command: list[str], **kwargs: Any):
+            del command, kwargs
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="Failed to connect to bus: No medium found",
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "Failed to connect to bus"):
+            reader_app.run_service_action(
+                "start", reader_app.IRODORI_SERVICE, runner=failing_runner
+            )
+
+        def missing_runner(command: list[str], **kwargs: Any):
+            del command, kwargs
+            raise FileNotFoundError("systemctl")
+
+        with self.assertRaisesRegex(RuntimeError, "systemctl が見つかりません"):
+            reader_app.query_service_status("speech-dispatcher.service", runner=missing_runner)
+
     def test_reader_state_path_respects_environment(self) -> None:
         from speech_dispatcher import app as reader_app
 
