@@ -146,6 +146,8 @@ cp speech_dispatcher/voices/*.wav ~/.config/irodori-tts-spd/voices/
 3. 1文がモデルのトークン上限または1回の生成の音声長上限を超える場合は、その文の中央に最も近い `、` で2分割します。`、` がなければ中央に最も近い空白で分割し、それでも分割できない場合はタグを壊さずに分割できないためエラーにします。分割後の片方がまだ上限を超える場合は同じ規則を繰り返します。
 4. `[笑い]` などの `[...]` タグや `<whisper>...</whisper>` などのスコープ付きタグの内側では分割しません。
 
+`irodori-generic.conf` では `sd_generic` 側の自動分割を止め（`GenericDelimiters "|"` と大きな `GenericMaxChunkLength`）、テキスト全体をデーモンへ渡します。既存環境では `install.sh` を再実行してモジュール設定を更新し、Speech Dispatcher を再起動してください。
+
 分割した各チャンクには同じボイスプロファイル（`voice_caption` / `ref_wav`、`style_caption`、`text_prefix` / `text_suffix`）と同じ話速（`rate` から計算した `duration_scale`）を適用し、乱数シードも全チャンクで共通にします（`seed` 未指定ならリクエスト開始時に1つ選んで再利用します）。音声は元の順に並べ、同じ段落内の文間には `0.3` 秒、段落間には `0.7` 秒の無音を挿入して1つの WAV として返します。
 
 分割が必要なリクエストは登録済みのボイス名（`config.json` の `voices` のキー）を指定する必要があります。`voice` が `none`・未指定・未登録の名前で、かつ文や長さによる分割が発生する場合は `invalid_argument` エラーを返します。分割が不要な単文では従来どおり `default`（なければ先頭のボイス）へフォールバックします。

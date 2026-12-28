@@ -380,6 +380,8 @@ class ConfigAndMappingTests(unittest.TestCase):
             re.findall(r'^AddVoice\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"', conf_text, flags=re.MULTILINE)
         )
         self.assertEqual(conf_voices, set(cfg.voices.keys()))
+        self.assertIn('GenericDelimiters "|"', conf_text)
+        self.assertIn("GenericMaxChunkLength 1000000", conf_text)
         for name, profile in cfg.voices.items():
             if profile.text_prefix.startswith("<whisper>"):
                 self.assertTrue(profile.text_suffix.endswith("</whisper>"), name)
@@ -1061,6 +1063,11 @@ class SocketProtocolTests(unittest.TestCase):
             proc.stdin.flush()
             _read_until("702 END")
 
+            long_text = "これは長い文章です。This is a long sentence. " * 30
+            proc.stdin.write(f"SPEAK\n{long_text}\n.\n")
+            proc.stdin.flush()
+            _read_until("702 END")
+
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
             proc.wait(timeout=5)
@@ -1073,7 +1080,7 @@ class SocketProtocolTests(unittest.TestCase):
                     stream.close()
 
         self.assertTrue(out_wav.exists(), "sd_generic did not write captured WAV")
-        self.assertEqual(len(self.engine.calls), 2)
+        self.assertEqual(len(self.engine.calls), 3)
         call = self.engine.calls[0]
         self.assertEqual(call["text"], text)
         self.assertEqual(call["voice"], "calm_female")
@@ -1081,6 +1088,7 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(call["volume"], 80.0)
         self.assertEqual(call["language"], "ja")
         self.assertEqual(self.engine.calls[1]["voice"], "whisper_female")
+        self.assertEqual(self.engine.calls[2]["text"], long_text)
         with wave.open(str(out_wav), "rb") as wf:
             self.assertEqual(wf.getframerate(), 16000)
             self.assertEqual(wf.getnframes(), 160)
