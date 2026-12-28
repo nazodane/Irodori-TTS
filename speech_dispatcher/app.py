@@ -545,12 +545,22 @@ class ReaderWindow(_WindowBase):
         self._service_status: dict[str, ServiceStatus] = {}
         self._service_widgets: dict[str, dict[str, Any]] = {}
 
+        # Keep the window within the monitor work area: expanding the service/log
+        # section (or opening logs on small displays) scrolls the page instead of
+        # forcing the window taller than the screen.
+        self.main_scroll = Gtk.ScrolledWindow()
+        self.main_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.main_scroll.set_hexpand(True)
+        self.main_scroll.set_vexpand(True)
+        self.set_child(self.main_scroll)
+
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_margin_top(18)
         root.set_margin_bottom(18)
         root.set_margin_start(18)
         root.set_margin_end(18)
-        self.set_child(root)
+        self.main_content = root
+        self.main_scroll.set_child(root)
 
         title = Gtk.Label(label=APP_TITLE)
         title.add_css_class("title-2")
@@ -952,6 +962,28 @@ class ReaderWindow(_WindowBase):
         widgets["log_button"].set_label("ログを隠す" if show_logs else "ログを表示")
         if show_logs:
             self.refresh_service_logs(service)
+            if GLib is not None:
+                GLib.idle_add(self._scroll_service_log_into_view, service)
+
+    def _scroll_service_log_into_view(self, service: ManagedService) -> bool:
+        if self._closing:
+            return False
+        widgets = self._service_widgets.get(service.unit)
+        if widgets is None or not widgets["log_box"].get_visible():
+            return False
+        ok, bounds = widgets["log_box"].compute_bounds(self.main_content)
+        if not ok:
+            return False
+        adjustment = self.main_scroll.get_vadjustment()
+        target_bottom = bounds.get_y() + bounds.get_height()
+        visible_bottom = adjustment.get_value() + adjustment.get_page_size()
+        if target_bottom > visible_bottom:
+            value = min(
+                adjustment.get_upper() - adjustment.get_page_size(),
+                target_bottom - adjustment.get_page_size(),
+            )
+            adjustment.set_value(max(0.0, value))
+        return False
 
     def close_service_log(self, service: ManagedService) -> None:
         widgets = self._service_widgets.get(service.unit)
