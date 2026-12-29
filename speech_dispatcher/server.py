@@ -12,6 +12,7 @@ import io
 import json
 import math
 import os
+import queue
 import secrets
 import select
 import signal
@@ -52,6 +53,9 @@ from speech_dispatcher.long_text import (  # noqa: E402
 
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB safety cap per JSON command line.
 CLIENT_IO_TIMEOUT = 30.0
+STREAM_PREFETCH_CHUNKS = 2
+STREAM_QUEUE_POLL_SECONDS = 0.05
+STREAM_WORKER_JOIN_SECONDS = 0.5
 
 
 def _configure_cuda_allocator() -> None:
@@ -705,6 +709,46 @@ def _send_stream_chunk(conn: socket.socket, chunk: PcmChunk) -> None:
         conn.sendall(chunk.pcm)
 
 
+def _stream_chunk_producer(
+    chunks: Any,
+    out_queue: queue.Queue[tuple[str, Any]],
+    stop_event: threading.Event,
+) -> None:
+    """Synthesize chunks ahead on a worker while the sender waits on playback backpressure."""
+
+    def put(item: tuple[str, Any]) -> bool:
+        while not stop_event.is_set():
+            try:
+                out_queue.put(item, timeout=STREAM_QUEUE_POLL_SECONDS)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    error: BaseException | None = None
+    try:
+        for next_chunk in chunks:
+            if stop_event.is_set():
+                return
+            if not put(("chunk", next_chunk)):
+                return
+    except BaseException as exc:
+        error = exc
+    finally:
+        try:
+            chunks.close()
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        if not stop_event.is_set():
+            if error is None:
+                put(("done", None))
+            elif isinstance(error, Exception):
+                put(("error", error))
+            else:
+                put(("error", RuntimeError(f"Streaming synthesis failed: {error!r}")))
+
+
 def _handle_streaming_synthesis(
     conn: socket.socket,
     engine: Any,
@@ -725,78 +769,93 @@ def _handle_streaming_synthesis(
         language=language,
         conn=conn,
     )
+    out_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=STREAM_PREFETCH_CHUNKS)
+    stop_event = threading.Event()
+    producer = threading.Thread(
+        target=_stream_chunk_producer,
+        args=(chunks, out_queue, stop_event),
+        name="irodori-stream-producer",
+        daemon=True,
+    )
+    producer.start()
     try:
-        first = next(chunks)
-    except StopIteration:
-        chunks.close()
-        _send_json_line(
-            conn,
-            {
-                "ok": True,
-                "content_length": 0,
-                "sample_rate": int(engine.sample_rate),
-                "duration": 0.0,
-            },
-        )
-        return
-    except BaseException:
-        chunks.close()
-        raise
-
-    sample_rate = int(first.sample_rate)
-    channels = int(first.channels)
-    total_frames = 0
-    chunk: PcmChunk | None = first
-    try:
-        # A player consumes audio in real time, so sending a long chunk can block on
-        # backpressure for the chunk's full playback duration. The request-read timeout
-        # must not abort an active stream; disconnect detection still uses select().
-        conn.settimeout(None)
-        # Wait for the first chunk before announcing a stream: validation errors still
-        # arrive as a normal {"ok": false} header that old clients understand.
-        _send_json_line(
-            conn,
-            {
-                "ok": True,
-                "streaming": True,
-                "sample_rate": sample_rate,
-                "channels": channels,
-                "sample_width": 2,
-            },
-        )
-        while chunk is not None:
-            if chunk.sample_rate != sample_rate or chunk.channels != channels:
-                raise ValueError("Synthesized chunks returned inconsistent audio formats.")
-            _send_stream_chunk(conn, chunk)
-            total_frames += len(chunk.pcm) // (channels * 2)
-            try:
-                chunk = next(chunks)
-            except StopIteration:
-                chunk = None
-        _send_json_line(
-            conn,
-            {
-                "type": "done",
-                "ok": True,
-                "sample_rate": sample_rate,
-                "channels": channels,
-                "duration": round(total_frames / float(sample_rate), 4),
-            },
-        )
-    except (BrokenPipeError, ConnectionResetError):
-        raise
-    except Exception as exc:
-        print(
-            f"[irodori-spd] Error during streaming synthesis: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
+        kind, item = out_queue.get()
+        if kind == "done":
+            _send_json_line(
+                conn,
+                {
+                    "ok": True,
+                    "content_length": 0,
+                    "sample_rate": int(engine.sample_rate),
+                    "duration": 0.0,
+                },
+            )
+            return
+        if kind == "error":
+            raise item
+        if kind != "chunk":
+            raise RuntimeError(f"Invalid stream producer message: {kind!r}")
+        first: PcmChunk = item
+        sample_rate = int(first.sample_rate)
+        channels = int(first.channels)
+        total_frames = 0
+        chunk: PcmChunk | None = first
         try:
-            _send_json_line(conn, {"type": "error", "ok": False, "error": str(exc)})
-        except OSError:
-            pass
+            # A player consumes audio in real time, so sending a long chunk can block on
+            # backpressure for the chunk's full playback duration. The request-read timeout
+            # must not abort an active stream; disconnect detection still uses select().
+            conn.settimeout(None)
+            # Wait for the first chunk before announcing a stream: validation errors still
+            # arrive as a normal {"ok": false} header that old clients understand.
+            _send_json_line(
+                conn,
+                {
+                    "ok": True,
+                    "streaming": True,
+                    "sample_rate": sample_rate,
+                    "channels": channels,
+                    "sample_width": 2,
+                },
+            )
+            while chunk is not None:
+                if chunk.sample_rate != sample_rate or chunk.channels != channels:
+                    raise ValueError("Synthesized chunks returned inconsistent audio formats.")
+                _send_stream_chunk(conn, chunk)
+                total_frames += len(chunk.pcm) // (channels * 2)
+                kind, item = out_queue.get()
+                if kind == "chunk":
+                    chunk = item
+                elif kind == "done":
+                    chunk = None
+                elif kind == "error":
+                    raise item
+                else:  # pragma: no cover - producer only sends known kinds
+                    raise RuntimeError(f"Invalid stream producer message: {kind!r}")
+            _send_json_line(
+                conn,
+                {
+                    "type": "done",
+                    "ok": True,
+                    "sample_rate": sample_rate,
+                    "channels": channels,
+                    "duration": round(total_frames / float(sample_rate), 4),
+                },
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as exc:
+            print(
+                f"[irodori-spd] Error during streaming synthesis: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                _send_json_line(conn, {"type": "error", "ok": False, "error": str(exc)})
+            except OSError:
+                pass
     finally:
-        chunks.close()
+        stop_event.set()
+        producer.join(timeout=STREAM_WORKER_JOIN_SECONDS)
 
 
 class _RequestHandler(socketserver.BaseRequestHandler):

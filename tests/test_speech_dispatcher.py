@@ -1772,6 +1772,147 @@ class SocketProtocolTests(unittest.TestCase):
             stream_server.server_close()
             server_thread.join(timeout=2)
 
+    def test_streaming_prefetches_next_chunk_while_playback_is_blocked(self) -> None:
+        class _PrefetchEngine:
+            sample_rate = 44100
+
+            def __init__(self) -> None:
+                self.second_chunk_started = threading.Event()
+
+            def iter_pcm_chunks(self, **_kwargs: Any):
+                yield server.PcmChunk(
+                    pcm=b"\x00\x00" * 2_000_000,
+                    sample_rate=44100,
+                    channels=1,
+                    paragraph=0,
+                    duration=2_000_000 / 44100,
+                    pause_seconds=0.0,
+                )
+                self.second_chunk_started.set()
+                yield server.PcmChunk(
+                    pcm=b"\x01\x00" * 4,
+                    sample_rate=44100,
+                    channels=1,
+                    paragraph=0,
+                    duration=4 / 44100,
+                    pause_seconds=0.0,
+                )
+
+        engine = _PrefetchEngine()
+        sock_path = Path(self.tmp.name) / "prefetch.sock"
+        stream_server = server._UnixServer(
+            str(sock_path),
+            server._RequestHandler,
+            engine,  # type: ignore[arg-type]
+        )
+        server_thread = threading.Thread(target=stream_server.serve_forever, daemon=True)
+        server_thread.start()
+
+        release_playback = threading.Event()
+
+        class _BlockedPlaybackSink:
+            def __init__(self) -> None:
+                self.data = bytearray()
+                self.stalled = threading.Event()
+
+            def write(self, data: bytes) -> int:
+                if not self.stalled.is_set():
+                    self.stalled.set()
+                    if not release_playback.wait(5.0):
+                        raise TimeoutError("test did not release playback")
+                self.data.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        sink = _BlockedPlaybackSink()
+        result: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                result["header"] = client.stream_request(
+                    sock_path,
+                    {
+                        "cmd": "synthesize",
+                        "text": "一。二。",
+                        "voice": "default",
+                        "stream": True,
+                    },
+                    timeout=5.0,
+                    sink=sink,
+                )
+            except Exception as exc:  # pragma: no cover - assertion reports it
+                result["error"] = exc
+
+        worker_thread = threading.Thread(target=worker, daemon=True)
+        try:
+            worker_thread.start()
+            self.assertTrue(
+                sink.stalled.wait(5.0),
+                msg=f"playback never blocked: {result!r}",
+            )
+            # The next chunk must be synthesized on a worker while sending chunk 1
+            # blocks on playback backpressure, so playback has no synthesis gap.
+            self.assertTrue(
+                engine.second_chunk_started.wait(5.0),
+                "chunk 2 synthesis waited for chunk 1 playback to finish",
+            )
+            release_playback.set()
+            worker_thread.join(timeout=5.0)
+            self.assertFalse(worker_thread.is_alive())
+            self.assertNotIn("error", result)
+            self.assertEqual(result["header"]["type"], "done")
+            self.assertEqual(len(sink.data), 44 + 4_000_000 + 8)
+        finally:
+            release_playback.set()
+            stream_server.shutdown()
+            stream_server.server_close()
+            server_thread.join(timeout=2)
+
+    def test_streaming_reports_error_after_earlier_chunk(self) -> None:
+        class _FailingStreamEngine:
+            sample_rate = 100
+
+            def iter_pcm_chunks(self, **_kwargs: Any):
+                yield server.PcmChunk(
+                    pcm=b"\x01\x00" * 4,
+                    sample_rate=100,
+                    channels=1,
+                    paragraph=0,
+                    duration=0.04,
+                    pause_seconds=0.0,
+                )
+                raise RuntimeError("second chunk failed")
+
+        sock_path = Path(self.tmp.name) / "stream-mid-error.sock"
+        stream_server = server._UnixServer(
+            str(sock_path),
+            server._RequestHandler,
+            _FailingStreamEngine(),  # type: ignore[arg-type]
+        )
+        server_thread = threading.Thread(target=stream_server.serve_forever, daemon=True)
+        server_thread.start()
+        sink = io.BytesIO()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "second chunk failed"):
+                client.stream_request(
+                    sock_path,
+                    {
+                        "cmd": "synthesize",
+                        "text": "一。二。",
+                        "voice": "default",
+                        "stream": True,
+                    },
+                    timeout=5.0,
+                    sink=sink,
+                )
+            self.assertEqual(len(sink.getvalue()), 44 + 8)
+        finally:
+            stream_server.shutdown()
+            stream_server.server_close()
+            server_thread.join(timeout=2)
+
     def test_streaming_send_survives_backpressure_beyond_request_timeout(self) -> None:
         class _LargeStreamEngine:
             sample_rate = 44100
