@@ -111,6 +111,42 @@ class ConfigAndMappingTests(unittest.TestCase):
     def test_default_socket_path_is_shared_with_client(self) -> None:
         self.assertIs(client.default_socket_path, default_socket_path)
 
+    def test_daemon_service_active_parses_systemctl_state(self) -> None:
+        for state, expected in (
+            ("active", True),
+            ("activating", True),
+            ("reloading", True),
+            ("inactive", False),
+            ("failed", False),
+        ):
+            with self.subTest(state=state):
+                with patch("speech_dispatcher.client.subprocess.run") as run:
+                    run.return_value = SimpleNamespace(
+                        returncode=0, stdout=f"ActiveState={state}\n"
+                    )
+                    self.assertEqual(client._daemon_service_active(), expected)
+                command = run.call_args.args[0]
+                self.assertEqual(
+                    command,
+                    [
+                        "systemctl",
+                        "--user",
+                        "show",
+                        "--property=ActiveState",
+                        "--no-pager",
+                        "--",
+                        "irodori-tts-spd.service",
+                    ],
+                )
+        with patch(
+            "speech_dispatcher.client.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("systemctl", 1),
+        ):
+            self.assertFalse(client._daemon_service_active())
+        with patch("speech_dispatcher.client.subprocess.run") as run:
+            run.return_value = SimpleNamespace(returncode=1, stdout="")
+            self.assertFalse(client._daemon_service_active())
+
     def test_client_cli_rejects_invalid_numbers(self) -> None:
         parser = client.build_parser()
         for args in (
@@ -119,6 +155,9 @@ class ConfigAndMappingTests(unittest.TestCase):
             ["--pitch", "loud"],
             ["--timeout", "0"],
             ["--timeout", "nan"],
+            ["--connect-wait", "-1"],
+            ["--connect-wait", "nan"],
+            ["--connect-wait", "inf"],
         ):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 parser.parse_args(args)
@@ -383,6 +422,7 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertEqual(conf_voices, set(cfg.voices.keys()))
         self.assertIn('GenericDelimiters "|"', conf_text)
         self.assertIn("GenericMaxChunkLength 1000000", conf_text)
+        self.assertIn("$PLAY_COMMAND || true", conf_text)
         for name, profile in cfg.voices.items():
             if profile.text_prefix.startswith("<whisper>"):
                 self.assertTrue(profile.text_suffix.endswith("</whisper>"), name)
@@ -1837,6 +1877,106 @@ class SocketProtocolTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             client.send_request(missing, {"cmd": "ping"})
 
+    def test_client_rejects_invalid_connect_wait_env(self) -> None:
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"IRODORI_SPD_CONNECT_WAIT": "-1"}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = client.main(["--socket", str(self.sock_path), "--ping"])
+        self.assertEqual(rc, 1)
+        self.assertIn("IRODORI_SPD_CONNECT_WAIT", stderr.getvalue())
+
+    def test_client_connect_wait_waits_for_socket_to_appear(self) -> None:
+        late_socket = Path(self.tmp.name) / "late.sock"
+        late_server: list[server._UnixServer] = []
+        startup_error: list[BaseException] = []
+
+        def start_late_server() -> None:
+            time.sleep(0.25)
+            try:
+                late_server.append(
+                    server._UnixServer(
+                        str(late_socket),
+                        server._RequestHandler,
+                        self.engine,  # type: ignore[arg-type]
+                    )
+                )
+                late_server[0].serve_forever()
+            except BaseException as exc:  # pragma: no cover - assertion reports it
+                startup_error.append(exc)
+
+        thread = threading.Thread(target=start_late_server, daemon=True)
+        thread.start()
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = client.main(
+                    [
+                        "--socket",
+                        str(late_socket),
+                        "--connect-wait",
+                        "2",
+                        "--timeout",
+                        "2",
+                        "--ping",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(startup_error, [])
+            self.assertTrue(json.loads(out.getvalue())["ok"])
+        finally:
+            if late_server:
+                late_server[0].shutdown()
+                late_server[0].server_close()
+            thread.join(timeout=2)
+
+    def test_client_auto_connect_wait_uses_active_user_service(self) -> None:
+        late_socket = Path(self.tmp.name) / "auto-late.sock"
+        late_server: list[server._UnixServer] = []
+
+        def start_late_server() -> None:
+            time.sleep(0.25)
+            late_server.append(
+                server._UnixServer(
+                    str(late_socket),
+                    server._RequestHandler,
+                    self.engine,  # type: ignore[arg-type]
+                )
+            )
+            late_server[0].serve_forever()
+
+        thread = threading.Thread(target=start_late_server, daemon=True)
+        thread.start()
+        try:
+            with patch.object(client, "_daemon_service_active", return_value=True) as active:
+                header, _ = client.send_request(
+                    late_socket,
+                    {"cmd": "ping"},
+                    timeout=2.0,
+                    wait_seconds=None,
+                )
+            self.assertTrue(header["ok"])
+            active.assert_called()
+        finally:
+            if late_server:
+                late_server[0].shutdown()
+                late_server[0].server_close()
+            thread.join(timeout=2)
+
+    def test_client_auto_connect_wait_fails_fast_when_service_inactive(self) -> None:
+        missing = Path(self.tmp.name) / "auto-missing.sock"
+        started = time.monotonic()
+        with patch.object(client, "_daemon_service_active", return_value=False):
+            with self.assertRaises(FileNotFoundError):
+                client.send_request(
+                    missing,
+                    {"cmd": "ping"},
+                    timeout=5.0,
+                    wait_seconds=None,
+                )
+        self.assertLess(time.monotonic() - started, 1.0)
+
     def test_client_skips_blank_text(self) -> None:
         with patch("speech_dispatcher.client.send_request") as mock_send:
             rc = client.main(["--socket", str(self.sock_path), "--text", "   "])
@@ -1934,6 +2074,104 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(call["language"], "ja")
         self.assertEqual(self.engine.calls[1]["voice"], "whisper_female")
         self.assertEqual(self.engine.calls[2]["text"], long_text)
+        with wave.open(str(out_wav), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 16000)
+            self.assertEqual(wf.getnframes(), 160)
+
+    @unittest.skipUnless(
+        Path("/usr/lib/speech-dispatcher-modules/sd_generic").exists(),
+        "sd_generic not installed",
+    )
+    def test_sd_generic_survives_missing_daemon_and_speaks_after_start(self) -> None:
+        late_socket = Path(self.tmp.name) / "late-generic.sock"
+        out_wav = Path(self.tmp.name) / "late-captured.wav"
+        template = (REPO_ROOT / "speech_dispatcher" / "irodori-generic.conf").read_text(
+            encoding="utf-8"
+        )
+        rendered = template.replace("__PYTHON__", sys.executable).replace(
+            "__REPO_ROOT__", str(REPO_ROOT)
+        )
+        rendered = rendered.replace("$PLAY_COMMAND", f"cat > '{out_wav}'")
+        conf_path = Path(self.tmp.name) / "late-irodori-generic.conf"
+        conf_path.write_text(rendered, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["IRODORI_SPD_SOCKET"] = str(late_socket)
+        env["IRODORI_SPD_CONNECT_WAIT"] = "0"
+
+        proc = subprocess.Popen(
+            ["/usr/lib/speech-dispatcher-modules/sd_generic", str(conf_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def _read_until(prefix: str) -> list[str]:
+            lines: list[str] = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError(f"EOF waiting for {prefix!r}; got {lines!r}")
+                lines.append(line.strip())
+                if line.startswith(prefix):
+                    return lines
+
+        late_server: list[server._UnixServer] = []
+        late_thread: threading.Thread | None = None
+        try:
+            proc.stdin.write("INIT\n")
+            proc.stdin.flush()
+            _read_until("299 OK")
+            proc.stdin.write("SET\nlanguage=ja\nvoice=female1\n.\n")
+            proc.stdin.flush()
+            _read_until("203 OK SETTINGS RECEIVED")
+
+            # The daemon is not running yet. The module must stay alive instead of
+            # exiting on the client's nonzero status and requiring a Dispatcher restart.
+            proc.stdin.write("SPEAK\n最初の発話\n.\n")
+            proc.stdin.flush()
+            _read_until("702 END")
+            self.assertIsNone(proc.poll())
+
+            late_server.append(
+                server._UnixServer(
+                    str(late_socket),
+                    server._RequestHandler,
+                    self.engine,  # type: ignore[arg-type]
+                )
+            )
+            late_thread = threading.Thread(target=late_server[0].serve_forever, daemon=True)
+            late_thread.start()
+            if out_wav.exists():
+                out_wav.unlink()
+
+            proc.stdin.write("SPEAK\n二回目の発話\n.\n")
+            proc.stdin.flush()
+            _read_until("702 END")
+            self.assertIsNone(proc.poll())
+
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            proc.wait(timeout=5)
+        finally:
+            if late_server:
+                late_server[0].shutdown()
+                late_server[0].server_close()
+            if late_thread is not None:
+                late_thread.join(timeout=2)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        self.assertTrue(out_wav.exists(), "sd_generic did not speak after daemon started")
+        self.assertEqual(len(self.engine.calls), 1)
+        self.assertEqual(self.engine.calls[0]["text"], "二回目の発話")
         with wave.open(str(out_wav), "rb") as wf:
             self.assertEqual(wf.getframerate(), 16000)
             self.assertEqual(wf.getnframes(), 160)

@@ -81,6 +81,8 @@ python3 speech_dispatcher/client.py --list-voices
 python3 speech_dispatcher/client.py --info   # デバイス・精度・ボイス設定などを JSON 表示
 ```
 
+`client.py` はデーモンのソケットがまだ存在しない場合、`irodori-tts-spd.service` が起動中または稼働中なら、モデルの読み込みが終わってソケットができるまで最大 `--timeout` 秒（既定 120 秒）待ちます。待ち時間は `--connect-wait SECONDS` または環境変数 `IRODORI_SPD_CONNECT_WAIT`（`0` で待たない）で上書きできます。デーモンが停止しているときは待たずにエラーにします。
+
 `systemd --user` を使う場合:
 
 ```bash
@@ -95,6 +97,8 @@ killall speech-dispatcher    # 既存の Speech Dispatcher を終了（未起動
 spd-say -O                   # モジュール一覧に irodori が表示されることを確認
 spd-say -o irodori "こんにちは。Speech DispatcherからIrodori-TTSを使っています。"
 ```
+
+Speech Dispatcher の再起動が必要なのは、初回セットアップ時と `irodori-generic.conf` / `speechd.conf` を変更・再インストールしたときだけです。`irodori-tts-spd.service` を後から起動・再起動しても Speech Dispatcher の再起動は不要です。`sd_generic` は合成コマンドが非ゼロ終了すると自ら終了し、Speech Dispatcher は終了した出力モジュールを自動では再起動しませんが、`irodori-generic.conf` は失敗時も終了コード 0 にし、`client.py` は起動中のデーモンを待つため、デーモン起動前の発話でモジュールが落ちず、起動後の次の発話からそのまま再生できます。
 
 別のボイスや話速・音量も指定できます:
 

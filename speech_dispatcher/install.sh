@@ -202,4 +202,6 @@ cat <<EOF
 
 3. Restart Speech Dispatcher and test:
    spd-say -r 0 -o irodori "こんにちは。Irodori-TTSをSpeech Dispatcherから使っています。"
+   Restart Speech Dispatcher only for this initial setup or after changing the module
+   configuration. Starting or restarting Irodori-TTS later does not require it.
 EOF

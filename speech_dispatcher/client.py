@@ -9,9 +9,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import socket
 import struct
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -23,6 +26,11 @@ if str(REPO_ROOT) not in sys.path:
 from speech_dispatcher.config import default_socket_path  # noqa: E402
 
 MAX_RESPONSE_HEADER_BYTES = 256 * 1024
+IRODORI_SERVICE_UNIT = "irodori-tts-spd.service"
+CONNECT_WAIT_ENV = "IRODORI_SPD_CONNECT_WAIT"
+SOCKET_RETRY_INTERVAL_SECONDS = 0.1
+SERVICE_STATE_TIMEOUT_SECONDS = 2.0
+SERVICE_STATE_CHECK_INTERVAL_SECONDS = 1.0
 
 
 def _read_header(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
@@ -128,22 +136,105 @@ def _streaming_wav_header(sample_rate: int, channels: int, sample_width: int = 2
     )
 
 
+def _daemon_service_active(unit: str = IRODORI_SERVICE_UNIT) -> bool:
+    """Return True when the systemd user Irodori daemon is running or starting."""
+    try:
+        proc = subprocess.run(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "--property=ActiveState",
+                "--no-pager",
+                "--",
+                unit,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=SERVICE_STATE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == "ActiveState":
+            return value.strip() in {"active", "activating", "reloading"}
+    return False
+
+
+def _connect_unix_socket(
+    socket_path: Path,
+    *,
+    timeout: float,
+    wait_seconds: float | None = 0.0,
+) -> socket.socket:
+    """Connect to the daemon socket, retrying while the daemon is still starting.
+
+    The daemon creates its socket only after loading the model. Waiting here lets a
+    Speech Dispatcher utterance queued during startup succeed instead of being lost.
+    With ``wait_seconds=None``, wait up to ``timeout`` only when the systemd user
+    service is active or starting, so a stopped daemon still fails immediately.
+    """
+    if wait_seconds is not None and (not math.isfinite(wait_seconds) or wait_seconds < 0.0):
+        raise ValueError(f"wait_seconds must be finite and nonnegative, got {wait_seconds!r}")
+    auto_service_wait = wait_seconds is None
+    socket_path = Path(socket_path).expanduser()
+    deadline = None if auto_service_wait else time.monotonic() + float(wait_seconds)
+    next_service_check = math.inf
+    while True:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(str(socket_path))
+            return sock
+        except FileNotFoundError:
+            sock.close()
+            error: OSError = FileNotFoundError(
+                f"Irodori-TTS daemon socket not found: {socket_path}\n"
+                "Start it with: python3 speech_dispatcher/server.py"
+            )
+        except ConnectionRefusedError as exc:
+            sock.close()
+            error = ConnectionRefusedError(
+                f"Cannot connect to Irodori-TTS daemon at {socket_path}: {exc}"
+            )
+        except BaseException:
+            sock.close()
+            raise
+        now = time.monotonic()
+        if auto_service_wait and deadline is None:
+            if not _daemon_service_active():
+                raise error
+            deadline = now + timeout
+            next_service_check = now + SERVICE_STATE_CHECK_INTERVAL_SECONDS
+        elif auto_service_wait and now >= next_service_check:
+            next_service_check = now + SERVICE_STATE_CHECK_INTERVAL_SECONDS
+            if not _daemon_service_active():
+                raise error
+        if deadline is not None and now >= deadline:
+            raise error
+        assert deadline is not None
+        time.sleep(min(SOCKET_RETRY_INTERVAL_SECONDS, max(0.0, deadline - now)))
+
+
 def send_request(
     socket_path: Path,
     payload: dict[str, Any],
     *,
     timeout: float = 120.0,
+    wait_seconds: float | None = 0.0,
 ) -> tuple[dict[str, Any], bytes]:
     """Send one JSON request and return (header, binary body bytes)."""
-    socket_path = Path(socket_path).expanduser()
-    if not socket_path.exists():
-        raise FileNotFoundError(
-            f"Irodori-TTS daemon socket not found: {socket_path}\n"
-            "Start it with: python3 speech_dispatcher/server.py"
-        )
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        sock.connect(str(socket_path))
+    sock = _connect_unix_socket(
+        Path(socket_path),
+        timeout=timeout,
+        wait_seconds=wait_seconds,
+    )
+    with sock:
         sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         header, leftover = _read_header(sock)
         if not header.get("ok"):
@@ -168,6 +259,7 @@ def stream_request(
     payload: dict[str, Any],
     *,
     timeout: float = 120.0,
+    wait_seconds: float | None = 0.0,
     sink: BinaryIO,
 ) -> dict[str, Any]:
     """Send a request and write audio to ``sink`` as each chunk arrives.
@@ -177,15 +269,12 @@ def stream_request(
     can start before the whole transcript is synthesized. Servers without streaming
     support return the existing one-shot WAV response, which is also written to ``sink``.
     """
-    socket_path = Path(socket_path).expanduser()
-    if not socket_path.exists():
-        raise FileNotFoundError(
-            f"Irodori-TTS daemon socket not found: {socket_path}\n"
-            "Start it with: python3 speech_dispatcher/server.py"
-        )
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        sock.connect(str(socket_path))
+    sock = _connect_unix_socket(
+        Path(socket_path),
+        timeout=timeout,
+        wait_seconds=wait_seconds,
+    )
+    with sock:
         sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         reader = _SocketReader(sock)
         header = _parse_header_line(reader.readline())
@@ -260,6 +349,13 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _nonnegative_float(value: str) -> float:
+    parsed = _finite_float(value)
+    if parsed < 0.0:
+        raise argparse.ArgumentTypeError(f"must be nonnegative, got {value!r}")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Send a synthesis request to the Irodori-TTS Speech Dispatcher daemon."
@@ -275,6 +371,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_float,
         default=120.0,
         help="Socket timeout in seconds.",
+    )
+    parser.add_argument(
+        "--connect-wait",
+        type=_nonnegative_float,
+        default=None,
+        help=(
+            "Seconds to wait for the daemon socket while starting. By default, wait up to "
+            f"--timeout while {IRODORI_SERVICE_UNIT} is active or starting, otherwise 0. "
+            f"The {CONNECT_WAIT_ENV} environment variable overrides the default."
+        ),
     )
     parser.add_argument("--voice", default=None, help="Voice profile name.")
     parser.add_argument(
@@ -313,22 +419,58 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_connect_wait(args: argparse.Namespace) -> float | None:
+    """Return an explicit socket wait, or None to wait only while the user service runs."""
+    if args.connect_wait is not None:
+        return float(args.connect_wait)
+    raw_env = os.environ.get(CONNECT_WAIT_ENV)
+    if raw_env is not None:
+        try:
+            wait_seconds = float(raw_env)
+        except ValueError as exc:
+            raise ValueError(
+                f"{CONNECT_WAIT_ENV} must be a nonnegative finite number, got {raw_env!r}"
+            ) from exc
+        if not math.isfinite(wait_seconds) or wait_seconds < 0.0:
+            raise ValueError(
+                f"{CONNECT_WAIT_ENV} must be a nonnegative finite number, got {raw_env!r}"
+            )
+        return wait_seconds
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     try:
+        wait_seconds = _resolve_connect_wait(args)
         if args.ping:
-            header, _ = send_request(args.socket, {"cmd": "ping"}, timeout=args.timeout)
+            header, _ = send_request(
+                args.socket,
+                {"cmd": "ping"},
+                timeout=args.timeout,
+                wait_seconds=wait_seconds,
+            )
             print(json.dumps(header, ensure_ascii=False))
             return 0
 
         if args.info:
-            header, _ = send_request(args.socket, {"cmd": "info"}, timeout=args.timeout)
+            header, _ = send_request(
+                args.socket,
+                {"cmd": "info"},
+                timeout=args.timeout,
+                wait_seconds=wait_seconds,
+            )
             print(json.dumps(header, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
 
         if args.list_voices:
-            header, _ = send_request(args.socket, {"cmd": "list_voices"}, timeout=args.timeout)
+            header, _ = send_request(
+                args.socket,
+                {"cmd": "list_voices"},
+                timeout=args.timeout,
+                wait_seconds=wait_seconds,
+            )
             for voice in header.get("voices", []):
                 print(voice)
             return 0
@@ -351,14 +493,25 @@ def main(argv: list[str] | None = None) -> int:
             "language": args.language,
         }
         if args.output is not None:
-            _, wav_bytes = send_request(args.socket, payload, timeout=args.timeout)
+            _, wav_bytes = send_request(
+                args.socket,
+                payload,
+                timeout=args.timeout,
+                wait_seconds=wait_seconds,
+            )
             if not wav_bytes:
                 return 0
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(wav_bytes)
         else:
             payload["stream"] = True
-            stream_request(args.socket, payload, timeout=args.timeout, sink=sys.stdout.buffer)
+            stream_request(
+                args.socket,
+                payload,
+                timeout=args.timeout,
+                wait_seconds=wait_seconds,
+                sink=sys.stdout.buffer,
+            )
         return 0
     except BrokenPipeError:
         return 0
