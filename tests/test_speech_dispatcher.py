@@ -854,6 +854,96 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertEqual(reader_app.punctuation_index("none"), 4)
         self.assertEqual(reader_app.punctuation_index("unknown"), 0)
 
+    def test_list_example_texts_filters_and_sorts_txt_files(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        repo_examples = reader_app.list_example_texts()
+        self.assertEqual(
+            [path.name for path in repo_examples],
+            [
+                "tts_context_test.txt",
+                "tts_emotion_test.txt",
+                "tts_general_test.txt",
+                "tts_multispeaker_test.txt",
+                "tts_story_test.txt",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "b.txt").write_text("B", encoding="utf-8")
+            (base / "a.txt").write_text("A", encoding="utf-8")
+            (base / "notes.md").write_text("ignored", encoding="utf-8")
+            (base / "folder.txt").mkdir()
+            self.assertEqual(
+                [path.name for path in reader_app.list_example_texts(base)],
+                ["a.txt", "b.txt"],
+            )
+            empty = base / "empty"
+            empty.mkdir()
+            with self.assertRaisesRegex(FileNotFoundError, "No .txt example files"):
+                reader_app.list_example_texts(empty)
+            with self.assertRaisesRegex(FileNotFoundError, "Examples directory not found"):
+                reader_app.list_example_texts(base / "missing")
+
+    def test_example_dropdown_loads_selected_text(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        class _Buffer:
+            def __init__(self) -> None:
+                self.text = ""
+                self.cursor = None
+
+            def set_text(self, text: str) -> None:
+                self.text = text
+
+            def get_start_iter(self) -> str:
+                return "start"
+
+            def place_cursor(self, cursor: str) -> None:
+                self.cursor = cursor
+
+        class _TextView:
+            def __init__(self) -> None:
+                self.buffer = _Buffer()
+
+            def get_buffer(self) -> _Buffer:
+                return self.buffer
+
+        class _Dropdown:
+            def __init__(self, selected: int) -> None:
+                self.selected = selected
+
+            def get_selected(self) -> int:
+                return self.selected
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.txt"
+            path.write_text("一行目。\n二行目。\n", encoding="utf-8")
+            statuses: list[str] = []
+            text_view = _TextView()
+            owner = SimpleNamespace(
+                example_paths=[path],
+                text_view=text_view,
+                _selected_index=lambda dropdown: int(dropdown.get_selected()),
+                _set_status=statuses.append,
+            )
+            reader_app.ReaderWindow.on_example_changed(owner, _Dropdown(0), None)
+            self.assertEqual(text_view.buffer.text, "")
+            self.assertEqual(statuses, [])
+
+            reader_app.ReaderWindow.on_example_changed(owner, _Dropdown(1), None)
+            self.assertEqual(text_view.buffer.text, "一行目。\n二行目。\n")
+            self.assertEqual(text_view.buffer.cursor, "start")
+            self.assertEqual(statuses, ["例文を読み込みました: sample.txt"])
+
+            stderr = io.StringIO()
+            owner.example_paths = [Path(tmp) / "missing.txt"]
+            with contextlib.redirect_stderr(stderr):
+                reader_app.ReaderWindow.on_example_changed(owner, _Dropdown(1), None)
+            self.assertEqual(text_view.buffer.text, "一行目。\n二行目。\n")
+            self.assertIn("例文の読み込みに失敗しました (missing.txt)", statuses[-1])
+            self.assertIn("missing.txt", stderr.getvalue())
+
     def test_reader_cli_parser_defaults_and_ranges(self) -> None:
         from speech_dispatcher import app as reader_app
 

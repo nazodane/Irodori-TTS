@@ -54,6 +54,7 @@ SPEECH_DISPATCHER_SOCKET_UNIT = "speech-dispatcher.socket"
 IRODORI_SERVICE_UNIT = "irodori-tts-spd.service"
 SERVICE_LOG_LINES = 200
 READER_STATE_FILENAME = "reader-state.json"
+EXAMPLE_TEXT_PLACEHOLDER = "例文を選択…"
 READER_STATE_KEYS = frozenset(
     {
         "module",
@@ -184,6 +185,25 @@ def punctuation_index(value: Any) -> int:
         if code is not None and code == normalized:
             return index
     return 0
+
+
+def default_examples_dir() -> Path:
+    """Return the example transcript directory shipped next to this application."""
+    return Path(__file__).resolve().parent / "examples"
+
+
+def list_example_texts(directory: Path | str | None = None) -> list[Path]:
+    """Return the example ``*.txt`` transcripts sorted by file name."""
+    base = Path(directory) if directory is not None else default_examples_dir()
+    if not base.is_dir():
+        raise FileNotFoundError(f"Examples directory not found: {base}")
+    paths = sorted(
+        (path for path in base.iterdir() if path.is_file() and path.suffix == ".txt"),
+        key=lambda path: path.name,
+    )
+    if not paths:
+        raise FileNotFoundError(f"No .txt example files found in {base}")
+    return paths
 
 
 def default_reader_state_path() -> Path:
@@ -825,9 +845,21 @@ class ReaderWindow(_WindowBase):
         title.set_xalign(0)
         root.append(title)
 
+        self.example_paths = list_example_texts()
+        text_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        root.append(text_header)
         label = Gtk.Label(label="読み上げる文章")
         label.set_xalign(0)
-        root.append(label)
+        label.set_hexpand(True)
+        text_header.append(label)
+        self.example_dropdown = Gtk.DropDown.new_from_strings(
+            [EXAMPLE_TEXT_PLACEHOLDER, *(path.name for path in self.example_paths)]
+        )
+        self.example_dropdown.set_tooltip_text(
+            "examples/ の .txt ファイルを読み上げる文章へ読み込みます"
+        )
+        self.example_dropdown.connect("notify::selected", self.on_example_changed)
+        text_header.append(self.example_dropdown)
 
         self.text_view = Gtk.TextView()
         self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
@@ -1814,6 +1846,23 @@ class ReaderWindow(_WindowBase):
         start, end = buffer.get_bounds()
         text = buffer.get_text(start, end, True)
         self.count_label.set_text(f"文字数: {len(text)}")
+
+    def on_example_changed(self, dropdown: Any, _pspec: Any) -> None:
+        index = self._selected_index(dropdown)
+        if index <= 0 or index > len(self.example_paths):
+            return
+        path = self.example_paths[index - 1]
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            message = f"例文の読み込みに失敗しました ({path.name}): {exc}"
+            print(f"speech_dispatcher/app.py: {message}", file=sys.stderr)
+            self._set_status(message)
+            return
+        buffer = self.text_view.get_buffer()
+        buffer.set_text(text)
+        buffer.place_cursor(buffer.get_start_iter())
+        self._set_status(f"例文を読み込みました: {path.name}")
 
     def on_refresh(self, _button: Any) -> None:
         self.connect_dispatcher()
