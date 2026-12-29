@@ -362,6 +362,10 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.AudioSRUpscaler(guidance_scale=float("inf"))
         with self.assertRaisesRegex(ValueError, "seed"):
             tune_voices.AudioSRUpscaler(seed=True)  # type: ignore[arg-type]
+        self.assertTrue(tune_voices._requires_low_vram_serialization("cuda", "cpu"))
+        self.assertTrue(tune_voices._requires_low_vram_serialization("cpu", "cuda:1"))
+        self.assertFalse(tune_voices._requires_low_vram_serialization("cpu", "cpu"))
+        self.assertFalse(tune_voices._requires_low_vram_serialization("mps", "cpu"))
 
     def test_tune_voices_validates_local_audiosr_checkout(self) -> None:
         from speech_dispatcher import tune_voices
@@ -381,7 +385,15 @@ class ConfigAndMappingTests(unittest.TestCase):
         from speech_dispatcher import tune_voices
 
         events: list[tuple[Any, ...]] = []
-        model = object()
+
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                return self
+
+        model = _FakeModel()
 
         def fake_build_model(*, model_name: str, device: str) -> object:
             events.append(("build", model_name, device))
@@ -449,10 +461,18 @@ class ConfigAndMappingTests(unittest.TestCase):
             return [waveforms[0]]
 
         upscaler = tune_voices.AudioSRUpscaler()
+
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                return self
+
         with patch.object(
             tune_voices,
             "_load_audiosr_components",
-            return_value=(lambda **kwargs: object(), fake_super_resolution_batch),
+            return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
         ):
             restored, rate = upscaler.upscale(np.zeros(2400, dtype=np.float32), 24000)
         self.assertEqual(rate, 48000)
@@ -480,10 +500,17 @@ class ConfigAndMappingTests(unittest.TestCase):
             ([], "unexpected result container"),
         )
 
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                return self
+
         def make_loader(results: list[Any]) -> Any:
             def load() -> tuple[Any, Any]:
                 return (
-                    lambda **kwargs: object(),
+                    lambda **kwargs: _FakeModel(),
                     lambda *args, **kwargs: results,
                 )
 
@@ -498,6 +525,68 @@ class ConfigAndMappingTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, pattern),
             ):
                 upscaler.upscale(np.zeros(2, dtype=np.float32), 48000)
+
+        with (
+            patch.object(
+                tune_voices,
+                "_load_audiosr_components",
+                return_value=(lambda **kwargs: object(), lambda *args, **kwargs: []),
+            ),
+            self.assertRaisesRegex(RuntimeError, "non-movable model"),
+        ):
+            tune_voices.AudioSRUpscaler().upscale(np.zeros(2, dtype=np.float32), 48000)
+
+    def test_audiosr_upscaler_parks_and_wakes_gpu_weights(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        events: list[tuple[Any, ...]] = []
+
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                events.append(("cpu",))
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                events.append(("to", str(device)))
+                return self
+
+        def fake_super_resolution_batch(
+            model: Any, waveforms: list[Any], **kwargs: Any
+        ) -> list[Any]:
+            events.append(("batch",))
+            return waveforms
+
+        upscaler = tune_voices.AudioSRUpscaler(device="cuda:0")
+        with (
+            patch.object(
+                tune_voices,
+                "_load_audiosr_components",
+                return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
+            ),
+            patch.object(
+                tune_voices,
+                "_release_device_cache",
+                side_effect=lambda device: events.append(("release", str(device))),
+            ),
+        ):
+            upscaler.park_weights()
+            self.assertEqual(events, [])
+            upscaler.upscale(np.array([0.1], dtype=np.float32), 48000)
+            upscaler.park_weights()
+            upscaler.park_weights()
+            upscaler.upscale(np.array([0.2], dtype=np.float32), 48000)
+        self.assertEqual(
+            events,
+            [
+                ("batch",),
+                ("cpu",),
+                ("release", "cuda:0"),
+                ("to", "cuda:0"),
+                ("batch",),
+            ],
+        )
 
     def test_tune_voices_super_resolves_before_measuring_and_scoring(self) -> None:
         import numpy as np
@@ -548,6 +637,9 @@ class ConfigAndMappingTests(unittest.TestCase):
             def __init__(self, **kwargs: Any) -> None:
                 self.kwargs = kwargs
 
+            def park_weights(self) -> None:
+                events.append(("park",))
+
             def upscale(self, wav: Any, sample_rate: int) -> tuple[Any, int]:
                 events.append(("upscale", sample_rate, round(float(wav[0]), 2)))
                 return np.full_like(wav, -0.5, dtype=np.float32), 48000
@@ -557,6 +649,7 @@ class ConfigAndMappingTests(unittest.TestCase):
                 self.calls = 0
 
             def synthesize(self, req: Any, log_fn: Any = None) -> Any:
+                events.append(("synth",))
                 self.calls += 1
                 if self.calls == 1:
                     audios = [
@@ -595,11 +688,17 @@ class ConfigAndMappingTests(unittest.TestCase):
             return 1.0
 
         cfg = ServerConfig.from_dict({"voices": {"default": {}}})
+        runtime_keys: list[dict[str, Any]] = []
+
+        def fake_runtime_key(**kwargs: Any) -> dict[str, Any]:
+            runtime_keys.append(kwargs)
+            return kwargs
+
         fake_runtime_module = SimpleNamespace(
             InferenceRuntime=_FakeInferenceRuntime,
-            RuntimeKey=lambda **kwargs: kwargs,
+            RuntimeKey=fake_runtime_key,
             SamplingRequest=lambda **kwargs: SimpleNamespace(**kwargs),
-            default_runtime_device=lambda: "cpu",
+            default_runtime_device=lambda: "cuda",
             download_hf_checkpoint=lambda repo: "/tmp/fake-checkpoint.pt",
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -625,15 +724,20 @@ class ConfigAndMappingTests(unittest.TestCase):
                         ]
                     )
             self.assertEqual(rc, 0)
+            self.assertIs(runtime_keys[0]["low_vram"], True)
             self.assertEqual(
                 events,
                 [
+                    ("park",),
+                    ("synth",),
                     ("upscale", 24000, 0.1),
                     ("measure", 48000, -0.5),
                     ("score", 1.0),
                     ("upscale", 24000, 0.2),
                     ("measure", 48000, -0.5),
                     ("score", 1.0),
+                    ("park",),
+                    ("synth",),
                     ("upscale", 24000, 0.3),
                     ("measure", 48000, -0.5),
                 ],

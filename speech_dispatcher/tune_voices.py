@@ -502,6 +502,43 @@ def _load_audiosr_components() -> tuple[Any, Any]:
     return build_model, super_resolution_batch
 
 
+def _resolve_audiosr_device(device: str) -> Any:
+    """Resolve AudioSR's device string the same way its build_model does."""
+    import torch
+
+    if device == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda:0")
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    return torch.device(device)
+
+
+def _release_device_cache(device: Any) -> None:
+    """Return allocator-cached memory for ``device`` after weights move to RAM."""
+    import torch
+
+    if device.type == "cuda":
+        if device.index is None:
+            torch.cuda.empty_cache()
+        else:
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+    elif device.type == "mps":
+        mps = getattr(torch, "mps", None)
+        if mps is not None and callable(getattr(mps, "empty_cache", None)):
+            mps.empty_cache()
+
+
+def _requires_low_vram_serialization(model_device: str, codec_device: str) -> bool:
+    """Whether Irodori-TTS uses CUDA and must offload weights around AudioSR."""
+    return any(
+        str(device).strip().lower().startswith("cuda") for device in (model_device, codec_device)
+    )
+
+
 class AudioSRUpscaler:
     """Restore high-frequency detail in generated mono audio with AudioSR."""
 
@@ -548,13 +585,37 @@ class AudioSRUpscaler:
         self.seed = seed
         self._model: Any = None
         self._super_resolution_batch: Any = None
+        self._model_device: Any = None
+        self._weights_parked = False
 
     def _ensure_model(self) -> None:
         if self._model is not None:
             return
         build_model, super_resolution_batch = _load_audiosr_components()
-        self._model = build_model(model_name=self.model_name, device=self.device)
+        model = build_model(model_name=self.model_name, device=self.device)
+        if not callable(getattr(model, "cpu", None)) or not callable(getattr(model, "to", None)):
+            raise RuntimeError(
+                f"AudioSR build_model returned a non-movable model of type {type(model).__name__}"
+            )
+        self._model = model
+        self._model_device = _resolve_audiosr_device(self.device)
         self._super_resolution_batch = super_resolution_batch
+
+    def park_weights(self) -> None:
+        """Move AudioSR weights to CPU so Irodori-TTS can use the same GPU alone."""
+        if self._model is None or self._weights_parked:
+            return
+        if self._model_device.type != "cpu":
+            self._model.cpu()
+            _release_device_cache(self._model_device)
+        self._weights_parked = True
+
+    def _wake_weights(self) -> None:
+        if self._model is None or not self._weights_parked:
+            return
+        if self._model_device.type != "cpu":
+            self._model.to(self._model_device)
+        self._weights_parked = False
 
     def upscale(self, waveform: Any, sample_rate: int) -> tuple[Any, int]:
         """Return a mono float32 waveform at 48 kHz after AudioSR super-resolution."""
@@ -583,6 +644,7 @@ class AudioSRUpscaler:
             audio = resampled.to(dtype=torch.float32).cpu().numpy()
 
         self._ensure_model()
+        self._wake_weights()
         results = self._super_resolution_batch(
             self._model,
             [audio],
@@ -867,6 +929,10 @@ def main(argv: list[str] | None = None) -> int:
     model_device = cfg.model_device or default_runtime_device()
     codec_device = cfg.codec_device or model_device
     default_precision = default_precision_for_device(model_device)
+    # Candidate search alternates Irodori-TTS synthesis and AudioSR restoration on a
+    # single consumer GPU. Park AudioSR between passes and offload Irodori-TTS after
+    # every request so the two models never occupy VRAM at the same time.
+    low_vram = cfg.low_vram or _requires_low_vram_serialization(model_device, codec_device)
     runtime = InferenceRuntime.from_key(
         RuntimeKey(
             checkpoint=ckpt,
@@ -875,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             codec_repo=cfg.codec_repo,
             model_precision=cfg.model_precision or default_precision,
             codec_precision=cfg.codec_precision or default_precision,
-            low_vram=cfg.low_vram,
+            low_vram=low_vram,
             pin_memory=cfg.pin_memory,
         )
     )
@@ -912,6 +978,7 @@ def main(argv: list[str] | None = None) -> int:
                 **runtime_kwargs,
             )
             t0 = time.monotonic()
+            upscaler.park_weights()
             res = runtime.synthesize(req, log_fn=None)
             dt = time.monotonic() - t0
 
@@ -988,6 +1055,7 @@ def main(argv: list[str] | None = None) -> int:
                 **runtime_kwargs,
             )
 
+        upscaler.park_weights()
         vres = runtime.synthesize(vreq, log_fn=None)
         wav_np = vres.audio.detach().cpu().float().squeeze(0).numpy()
         wav_np, wav_rate, vm = upscale_and_measure(upscaler, wav_np, vres.sample_rate)
