@@ -42,6 +42,11 @@ from speech_dispatcher.config import (  # noqa: E402
     default_precision_for_device,
 )
 
+from speech_dispatcher.aadd_diagnostics import (
+    diagnose_audio_aadd,
+    save_aadd_report,
+)
+
 DEFAULT_VERIFY_TEXT = "本日は晴天なり。設定が正しく反映されているか、確認しています。"
 DEFAULT_CONFIG = REPO_ROOT / "speech_dispatcher" / "config.example.json"
 DEFAULT_VOICES_DIR = REPO_ROOT / "speech_dispatcher" / "voices"
@@ -910,7 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=REPO_ROOT / "outputs" / "voice_tune",
     )
     parser.add_argument("--voices", nargs="*", default=None, help="Subset of preset names.")
-    parser.add_argument("--candidates", type=int, default=6, help="Candidates per preset.")
+    parser.add_argument("--candidates", type=int, default=20, help="Candidates per preset.")
     parser.add_argument("--base-seed", type=int, default=12000)
     parser.add_argument("--verify-seed", type=int, default=777)
     parser.add_argument("--verify-text", default=DEFAULT_VERIFY_TEXT)
@@ -1105,7 +1110,11 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.output_dir.expanduser()
     refs_dir = out_dir / "refs"
     verify_dir = out_dir / "verify"
+    aadd_dir = out_dir / "aadd"
+
     verify_dir.mkdir(parents=True, exist_ok=True)
+    aadd_dir.mkdir(parents=True, exist_ok=True)
+
     if not args.audit_only:
         refs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1146,6 +1155,19 @@ def main(argv: list[str] | None = None) -> int:
                 wav_np, wav_rate, metrics, sc = evaluate_audio(
                     upscaler, spec, wav_np, res.sample_rate
                 )
+                ref_path = refs_dir / f"tmp.wav"
+                rms = float(np.sqrt(np.mean(wav_np**2) + 1e-12))
+                target_rms = 10 ** (-21.0 / 20.0) if spec.whisper else 10 ** (-17.5 / 20.0)
+                gain = min(target_rms / rms, 0.98 / max(float(np.max(np.abs(wav_np))), 1e-6))
+
+                sf.write(ref_path, np.clip(wav_np * gain, -1.0, 1.0), wav_rate)
+
+                # AADD degradation diagnosis on the candidates.
+                candidate_aadd = diagnose_audio_aadd(ref_path)
+
+                if candidate_aadd.get("available") and len(candidate_aadd.get('detected', {})):
+                    continue
+
                 if sc > best_sc:
                     best_i, best_sc, best_m = i, sc, metrics
                     best_wav = wav_np
