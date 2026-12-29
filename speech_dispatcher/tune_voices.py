@@ -2,9 +2,10 @@
 """Generate, acoustically score, and verify Speech Dispatcher reference voice presets.
 
 Requires optional analysis packages (``librosa``, ``matplotlib``, ``numpy``, ``soundfile``)
-in addition to the repository's inference dependencies. Generated audio is super-resolved
-with the AudioSR checkout at ``speech_dispatcher/KG.versatile_audio_super_resolution``
-before acoustic scoring and verification.
+in addition to the repository's inference dependencies. Generated audio is low-pass
+filtered and super-resolved with the AudioSR checkout at
+``speech_dispatcher/KG.versatile_audio_super_resolution`` before acoustic scoring and
+verification.
 
 Examples:
   # Audit the current presets on an unseen sentence and render a spectrogram grid
@@ -54,6 +55,10 @@ DEFAULT_AUDIOSR_STEPS = 50
 DEFAULT_AUDIOSR_SAMPLER = "ddim"
 DEFAULT_AUDIOSR_GUIDANCE_SCALE = 3.5
 DEFAULT_AUDIOSR_SEED = 42
+# Irodori-TTS outputs 24 kHz audio, so its bandwidth ends at 12 kHz. A clean
+# low-pass there matches AudioSR's low-pass training condition and removes
+# unfamiliar high-frequency cutoff holes before AudioSR estimates its cutoff.
+DEFAULT_AUDIOSR_LOWPASS_HZ = 12000.0
 
 
 @dataclass(frozen=True)
@@ -608,6 +613,29 @@ def _resolve_audiosr_device(device: str) -> Any:
     return torch.device(device)
 
 
+def _lowpass_audio(audio: Any, sample_rate: int, cutoff_hz: float) -> Any:
+    """Apply a zero-phase low-pass so AudioSR sees a clean low-pass cutoff.
+
+    AudioSR is trained on low-pass filtered audio and can leave holes near
+    unfamiliar cutoffs such as codec artifacts. Filtering after resampling to
+    48 kHz gives it the cutoff pattern it expects before feature extraction.
+    """
+    import numpy as np
+    from scipy.signal import butter, sosfiltfilt
+
+    sos = butter(8, cutoff_hz, btype="low", fs=sample_rate, output="sos")
+    # Keep sosfiltfilt usable for the tiny waveforms in unit tests as well as real audio.
+    padlen = min(audio.size - 1, 3 * (2 * len(sos) + 1))
+    filtered = np.asarray(sosfiltfilt(sos, audio, padlen=padlen), dtype=np.float32)
+    if filtered.shape != audio.shape:
+        raise RuntimeError(
+            f"Low-pass filter changed audio shape from {audio.shape} to {filtered.shape}"
+        )
+    if not np.all(np.isfinite(filtered)):
+        raise RuntimeError("Low-pass filter produced non-finite samples")
+    return filtered
+
+
 def _release_device_cache(device: Any) -> None:
     """Return allocator-cached memory for ``device`` after weights move to RAM."""
     import torch
@@ -643,6 +671,7 @@ class AudioSRUpscaler:
         sampler: str = DEFAULT_AUDIOSR_SAMPLER,
         guidance_scale: float = DEFAULT_AUDIOSR_GUIDANCE_SCALE,
         seed: int = DEFAULT_AUDIOSR_SEED,
+        lowpass_hz: float = DEFAULT_AUDIOSR_LOWPASS_HZ,
     ) -> None:
         if model_name not in AUDIOSR_MODEL_NAMES:
             raise ValueError(f"model_name must be one of {AUDIOSR_MODEL_NAMES}, got {model_name!r}")
@@ -669,12 +698,23 @@ class AudioSRUpscaler:
             )
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError(f"seed must be an integer, got {seed!r}")
+        if (
+            isinstance(lowpass_hz, bool)
+            or not isinstance(lowpass_hz, (int, float))
+            or not math.isfinite(float(lowpass_hz))
+            or not 0.0 < float(lowpass_hz) < AUDIOSR_SAMPLE_RATE / 2.0
+        ):
+            raise ValueError(
+                f"lowpass_hz must be finite and between 0 and {AUDIOSR_SAMPLE_RATE / 2.0:g} Hz, "
+                f"got {lowpass_hz!r}"
+            )
         self.model_name = model_name
         self.device = device.strip()
         self.ddim_steps = ddim_steps
         self.sampler = sampler
         self.guidance_scale = float(guidance_scale)
         self.seed = seed
+        self.lowpass_hz = float(lowpass_hz)
         self._model: Any = None
         self._super_resolution_batch: Any = None
         self._model_device: Any = None
@@ -735,6 +775,7 @@ class AudioSRUpscaler:
             )
             audio = resampled.to(dtype=torch.float32).cpu().numpy()
 
+        audio = _lowpass_audio(audio, AUDIOSR_SAMPLE_RATE, self.lowpass_hz)
         self._ensure_model()
         self._wake_weights()
         results = self._super_resolution_batch(
@@ -845,6 +886,19 @@ def _nonnegative_float(value: str) -> float:
     return parsed
 
 
+def _audiosr_lowpass_hz(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a number, got {value!r}") from exc
+    limit = AUDIOSR_SAMPLE_RATE / 2.0
+    if not math.isfinite(parsed) or not 0.0 < parsed < limit:
+        raise argparse.ArgumentTypeError(
+            f"must be finite and between 0 and {limit:g} Hz, got {value!r}"
+        )
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Search, acoustically score, and verify Speech Dispatcher voice presets."
@@ -906,6 +960,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_AUDIOSR_SEED,
         help="AudioSR sampling seed.",
+    )
+    parser.add_argument(
+        "--audiosr-lowpass-hz",
+        type=_audiosr_lowpass_hz,
+        default=DEFAULT_AUDIOSR_LOWPASS_HZ,
+        help="Low-pass cutoff in Hz applied before AudioSR (between 0 and 24000).",
     )
     parser.add_argument(
         "--list-presets",
@@ -991,6 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
         sampler=args.audiosr_sampler,
         guidance_scale=args.audiosr_guidance_scale,
         seed=args.audiosr_seed,
+        lowpass_hz=args.audiosr_lowpass_hz,
     )
     _validate_audiosr_repo()
 

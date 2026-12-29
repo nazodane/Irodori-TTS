@@ -406,6 +406,7 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertEqual(args.audiosr_sampler, "ddim")
         self.assertEqual(args.audiosr_guidance_scale, 3.5)
         self.assertEqual(args.audiosr_seed, 42)
+        self.assertEqual(args.audiosr_lowpass_hz, 12000.0)
         with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
             tune_voices.main(["--audiosr-steps", "0"])
         with self.assertRaisesRegex(ValueError, "--audiosr-device"):
@@ -415,6 +416,9 @@ class ConfigAndMappingTests(unittest.TestCase):
             ["--audiosr-sampler", "euler"],
             ["--audiosr-guidance-scale", "-1"],
             ["--audiosr-guidance-scale", "nan"],
+            ["--audiosr-lowpass-hz", "0"],
+            ["--audiosr-lowpass-hz", "24000"],
+            ["--audiosr-lowpass-hz", "nan"],
         ):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 parser.parse_args(bad)
@@ -424,6 +428,10 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.AudioSRUpscaler(guidance_scale=float("inf"))
         with self.assertRaisesRegex(ValueError, "seed"):
             tune_voices.AudioSRUpscaler(seed=True)  # type: ignore[arg-type]
+        for bad_lowpass in (0.0, 24000.0, float("nan"), True):
+            with self.subTest(lowpass_hz=bad_lowpass):
+                with self.assertRaisesRegex(ValueError, "lowpass_hz"):
+                    tune_voices.AudioSRUpscaler(lowpass_hz=bad_lowpass)  # type: ignore[arg-type]
         self.assertTrue(tune_voices._requires_low_vram_serialization("cuda", "cpu"))
         self.assertTrue(tune_voices._requires_low_vram_serialization("cpu", "cuda:1"))
         self.assertFalse(tune_voices._requires_low_vram_serialization("cpu", "cpu"))
@@ -496,18 +504,67 @@ class ConfigAndMappingTests(unittest.TestCase):
             "_load_audiosr_components",
             return_value=(fake_build_model, fake_super_resolution_batch),
         ):
-            out1, rate1 = upscaler.upscale(np.array([0.1, -0.2], dtype=np.float32), 48000)
-            out2, rate2 = upscaler.upscale(np.array([0.3], dtype=np.float32), 48000)
+            out1, rate1 = upscaler.upscale(np.full(256, 0.1, dtype=np.float32), 48000)
+            out2, rate2 = upscaler.upscale(np.full(128, 0.3, dtype=np.float32), 48000)
         self.assertEqual(rate1, 48000)
         self.assertEqual(rate2, 48000)
-        np.testing.assert_allclose(out1, [0.6, 0.3], rtol=1e-6, atol=1e-6)
-        np.testing.assert_allclose(out2, [0.8], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(out1, np.full(256, 0.6), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(out2, np.full(128, 0.8), rtol=1e-6, atol=1e-6)
         self.assertEqual(out1.dtype, np.float32)
         self.assertEqual(events[0], ("build", "speech", "cpu"))
         self.assertEqual(events[1][0], "batch")
         self.assertIs(events[1][1], model)
         self.assertEqual(events[1][2:6], (7, 20, 2.5, "dpmpp2m"))
         self.assertEqual(len(events), 3)
+
+    def test_audiosr_upscaler_lowpasses_before_super_resolution(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        sr = 48000
+        t = np.arange(sr // 10) / sr
+        waveform = (np.sin(2 * np.pi * 1000 * t) + np.sin(2 * np.pi * 16000 * t)).astype(np.float32)
+        captured: dict[str, Any] = {}
+
+        def fake_super_resolution_batch(
+            model: Any, waveforms: list[Any], **kwargs: Any
+        ) -> list[Any]:
+            captured["input"] = waveforms[0].copy()
+            return [waveforms[0]]
+
+        upscaler = tune_voices.AudioSRUpscaler()
+
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                return self
+
+        with patch.object(
+            tune_voices,
+            "_load_audiosr_components",
+            return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
+        ):
+            restored, rate = upscaler.upscale(waveform, sr)
+
+        self.assertEqual(rate, 48000)
+        self.assertEqual(len(captured["input"]), len(waveform))
+        self.assertEqual(len(restored), len(waveform))
+
+        def tone_amplitude(samples: Any, frequency: float) -> float:
+            time = np.arange(len(samples)) / sr
+            projection = np.mean(samples * np.exp(-2j * np.pi * frequency * time))
+            return float(abs(projection) * 2.0)
+
+        original_low = tone_amplitude(waveform[200:-200], 1000.0)
+        original_high = tone_amplitude(waveform[200:-200], 16000.0)
+        filtered = captured["input"][200:-200]
+        filtered_low = tone_amplitude(filtered, 1000.0)
+        filtered_high = tone_amplitude(filtered, 16000.0)
+        self.assertGreater(filtered_low, original_low * 0.9)
+        self.assertLess(filtered_high, original_high * 0.01)
 
     def test_audiosr_upscaler_resamples_non_48k_input(self) -> None:
         import numpy as np
