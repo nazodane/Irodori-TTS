@@ -12,7 +12,7 @@ Speech Dispatcher (`sd_generic`) から Irodori-TTS v5 を使うための常駐�
 - `config.example.json`: サーバー設定とボイスプロファイルの例。
 - `irodori-tts-spd.service`: `systemd --user` 用ユニットファイル。
 - `install.sh`: `~/.config/speech-dispatcher/modules/` と `~/.config/irodori-tts-spd/` に設定を配置するスクリプト（`--uninstall` / `--purge` で削除も可能）。
-- `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。`--list-presets` で利用可能なプリセットを一覧表示できます。
+- `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。候補と検証音声は音響評価の前に `KG.versatile_audio_super_resolution` の AudioSR で 48 kHz へ超解像度化します。`--list-presets` で利用可能なプリセットを一覧表示できます。
 
 ## セットアップ
 
@@ -219,6 +219,8 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 ## 声の調整・再選定（`tune_voices.py`）
 
 `librosa` / `matplotlib` / `numpy` / `soundfile` が入っている環境で、プリセットの音響チェックや候補の再探索ができます（GPU VRAM が必要なため、必要に応じて `server.py` を一時停止して実行してください）。
+
+生成した音声は、`speech_dispatcher/KG.versatile_audio_super_resolution/` に配置した AudioSR で超解像度化してから音響指標の測定・スコアリング・検証を行い、保存する参照 WAV と検証 WAV も 48 kHz の超解像度化後の音声になります。AudioSR の初回実行時は Hugging Face からモデル（`speech` は約 6.18 GB）を取得します。既定では `--audiosr-model speech`、`--audiosr-device auto`、`--audiosr-steps 50`、`--audiosr-sampler ddim` を使用し、`--audiosr-model`（`basic` / `speech`）、`--audiosr-device`、`--audiosr-steps`（1〜1000）、`--audiosr-sampler`（`ddim` / `dpmpp2m` / `ddpm`）、`--audiosr-guidance-scale`、`--audiosr-seed` で変更できます。Irodori-TTS と AudioSR の両方を読み込むため、VRAM が不足する場合は `--audiosr-device` で別 GPU や CPU を指定してください。Irodori-TTS の出力が 24 kHz の場合は、評価前に AudioSR が 48 kHz へリサンプルします。
 
 ```bash
 # 利用可能なプリセット名と説明を表示（モデル不要）

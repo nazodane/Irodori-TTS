@@ -2,7 +2,9 @@
 """Generate, acoustically score, and verify Speech Dispatcher reference voice presets.
 
 Requires optional analysis packages (``librosa``, ``matplotlib``, ``numpy``, ``soundfile``)
-in addition to the repository's inference dependencies.
+in addition to the repository's inference dependencies. Generated audio is super-resolved
+with the AudioSR checkout at ``speech_dispatcher/KG.versatile_audio_super_resolution``
+before acoustic scoring and verification.
 
 Examples:
   # Audit the current presets on an unseen sentence and render a spectrogram grid
@@ -42,6 +44,16 @@ from speech_dispatcher.config import (  # noqa: E402
 DEFAULT_VERIFY_TEXT = "本日は晴天なり。設定が正しく反映されているか、確認しています。"
 DEFAULT_CONFIG = REPO_ROOT / "speech_dispatcher" / "config.example.json"
 DEFAULT_VOICES_DIR = REPO_ROOT / "speech_dispatcher" / "voices"
+AUDIOSR_REPO_DIR = Path(__file__).resolve().parent / "KG.versatile_audio_super_resolution"
+AUDIOSR_SAMPLE_RATE = 48000
+AUDIOSR_MODEL_NAMES = ("basic", "speech")
+AUDIOSR_SAMPLERS = ("ddim", "dpmpp2m", "ddpm")
+DEFAULT_AUDIOSR_MODEL = "speech"
+DEFAULT_AUDIOSR_DEVICE = "auto"
+DEFAULT_AUDIOSR_STEPS = 50
+DEFAULT_AUDIOSR_SAMPLER = "ddim"
+DEFAULT_AUDIOSR_GUIDANCE_SCALE = 3.5
+DEFAULT_AUDIOSR_SEED = 42
 
 
 @dataclass(frozen=True)
@@ -459,6 +471,158 @@ def measure_audio(wav: Any, sr: int) -> dict[str, float]:
     }
 
 
+def _validate_audiosr_repo(repo_dir: Path | str | None = None) -> Path:
+    """Return the local AudioSR checkout path after verifying its package exists."""
+    repo = Path(AUDIOSR_REPO_DIR if repo_dir is None else repo_dir).expanduser().resolve()
+    if not (repo / "audiosr" / "__init__.py").is_file():
+        raise FileNotFoundError(
+            f"AudioSR repository not found at {repo}; expected the audiosr/ package "
+            "from KG.versatile_audio_super_resolution"
+        )
+    return repo
+
+
+def _load_audiosr_components() -> tuple[Any, Any]:
+    """Import build_model and super_resolution_batch from the local AudioSR checkout."""
+    repo = _validate_audiosr_repo()
+    repo_str = str(repo)
+    if sys.path[:1] != [repo_str]:
+        while repo_str in sys.path:
+            sys.path.remove(repo_str)
+        sys.path.insert(0, repo_str)
+    import audiosr
+
+    module_file = getattr(audiosr, "__file__", None)
+    if module_file is None or Path(module_file).resolve().parent != repo / "audiosr":
+        raise RuntimeError(
+            f"Imported audiosr from {module_file!r}, expected the checkout at {repo / 'audiosr'}"
+        )
+    from audiosr import build_model, super_resolution_batch
+
+    return build_model, super_resolution_batch
+
+
+class AudioSRUpscaler:
+    """Restore high-frequency detail in generated mono audio with AudioSR."""
+
+    def __init__(
+        self,
+        *,
+        model_name: str = DEFAULT_AUDIOSR_MODEL,
+        device: str = DEFAULT_AUDIOSR_DEVICE,
+        ddim_steps: int = DEFAULT_AUDIOSR_STEPS,
+        sampler: str = DEFAULT_AUDIOSR_SAMPLER,
+        guidance_scale: float = DEFAULT_AUDIOSR_GUIDANCE_SCALE,
+        seed: int = DEFAULT_AUDIOSR_SEED,
+    ) -> None:
+        if model_name not in AUDIOSR_MODEL_NAMES:
+            raise ValueError(f"model_name must be one of {AUDIOSR_MODEL_NAMES}, got {model_name!r}")
+        if not isinstance(device, str) or not device.strip():
+            raise ValueError(f"device must be a non-empty string, got {device!r}")
+        if (
+            isinstance(ddim_steps, bool)
+            or not isinstance(ddim_steps, int)
+            or not 1 <= ddim_steps <= 1000
+        ):
+            raise ValueError(
+                f"ddim_steps must be an integer between 1 and 1000, got {ddim_steps!r}"
+            )
+        if sampler not in AUDIOSR_SAMPLERS:
+            raise ValueError(f"sampler must be one of {AUDIOSR_SAMPLERS}, got {sampler!r}")
+        if (
+            isinstance(guidance_scale, bool)
+            or not isinstance(guidance_scale, (int, float))
+            or not math.isfinite(float(guidance_scale))
+            or float(guidance_scale) < 0.0
+        ):
+            raise ValueError(
+                f"guidance_scale must be finite and nonnegative, got {guidance_scale!r}"
+            )
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError(f"seed must be an integer, got {seed!r}")
+        self.model_name = model_name
+        self.device = device.strip()
+        self.ddim_steps = ddim_steps
+        self.sampler = sampler
+        self.guidance_scale = float(guidance_scale)
+        self.seed = seed
+        self._model: Any = None
+        self._super_resolution_batch: Any = None
+
+    def _ensure_model(self) -> None:
+        if self._model is not None:
+            return
+        build_model, super_resolution_batch = _load_audiosr_components()
+        self._model = build_model(model_name=self.model_name, device=self.device)
+        self._super_resolution_batch = super_resolution_batch
+
+    def upscale(self, waveform: Any, sample_rate: int) -> tuple[Any, int]:
+        """Return a mono float32 waveform at 48 kHz after AudioSR super-resolution."""
+        import numpy as np
+
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+            raise ValueError(f"sample_rate must be a positive integer, got {sample_rate!r}")
+        audio = np.asarray(waveform, dtype=np.float32)
+        if audio.ndim == 2 and audio.shape[0] == 1:
+            audio = audio[0]
+        if audio.ndim != 1:
+            raise ValueError(f"AudioSR expects mono audio, got shape {audio.shape}")
+        if audio.size == 0:
+            raise ValueError("AudioSR input must contain at least one sample")
+        if not np.all(np.isfinite(audio)):
+            raise ValueError("AudioSR input must contain only finite samples")
+        if sample_rate != AUDIOSR_SAMPLE_RATE:
+            import torch
+            import torchaudio
+
+            resampled = torchaudio.functional.resample(
+                torch.from_numpy(np.ascontiguousarray(audio)),
+                orig_freq=sample_rate,
+                new_freq=AUDIOSR_SAMPLE_RATE,
+            )
+            audio = resampled.to(dtype=torch.float32).cpu().numpy()
+
+        self._ensure_model()
+        results = self._super_resolution_batch(
+            self._model,
+            [audio],
+            seed=self.seed,
+            ddim_steps=self.ddim_steps,
+            guidance_scale=self.guidance_scale,
+            sampler=self.sampler,
+        )
+        if not isinstance(results, (list, tuple)) or len(results) != 1:
+            raise RuntimeError(f"AudioSR returned an unexpected result container: {results!r}")
+        restored = np.asarray(results[0], dtype=np.float32)
+        if restored.ndim == 2 and restored.shape[0] == 1:
+            restored = restored[0]
+        if restored.ndim != 1:
+            raise RuntimeError(f"AudioSR returned shape {restored.shape}, expected mono audio")
+        if restored.size != audio.size:
+            raise RuntimeError(
+                f"AudioSR changed the audio length from {audio.size} to {restored.size} samples"
+            )
+        if not np.all(np.isfinite(restored)):
+            raise RuntimeError("AudioSR returned non-finite samples")
+        return restored, AUDIOSR_SAMPLE_RATE
+
+
+def upscale_and_measure(
+    upscaler: AudioSRUpscaler, wav: Any, sample_rate: int
+) -> tuple[Any, int, dict[str, float]]:
+    """Super-resolve generated audio and measure the restored waveform and its rate."""
+    restored, restored_rate = upscaler.upscale(wav, sample_rate)
+    return restored, restored_rate, measure_audio(restored, restored_rate)
+
+
+def evaluate_audio(
+    upscaler: AudioSRUpscaler, spec: PresetSpec, wav: Any, sample_rate: int
+) -> tuple[Any, int, dict[str, float], float]:
+    """Super-resolve generated audio before measuring and scoring it against ``spec``."""
+    restored, restored_rate, metrics = upscale_and_measure(upscaler, wav, sample_rate)
+    return restored, restored_rate, metrics, score_candidate(spec, metrics)
+
+
 def save_spectrogram_grid(items: list[tuple[str, Path, dict[str, float]]], out_png: Path) -> None:
     """Save a 2-column mel-spectrogram grid annotated with each preset's acoustic metrics."""
     import librosa
@@ -552,6 +716,41 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"Override config {field_name} during candidate search and verification.",
         )
     parser.add_argument(
+        "--audiosr-model",
+        choices=AUDIOSR_MODEL_NAMES,
+        default=DEFAULT_AUDIOSR_MODEL,
+        help="AudioSR checkpoint applied before acoustic scoring and verification.",
+    )
+    parser.add_argument(
+        "--audiosr-device",
+        default=DEFAULT_AUDIOSR_DEVICE,
+        help="Device for AudioSR inference (auto, cpu, cuda, cuda:N, or mps).",
+    )
+    parser.add_argument(
+        "--audiosr-steps",
+        type=int,
+        default=DEFAULT_AUDIOSR_STEPS,
+        help="AudioSR DDIM steps from 1 to 1000.",
+    )
+    parser.add_argument(
+        "--audiosr-sampler",
+        choices=AUDIOSR_SAMPLERS,
+        default=DEFAULT_AUDIOSR_SAMPLER,
+        help="AudioSR sampler.",
+    )
+    parser.add_argument(
+        "--audiosr-guidance-scale",
+        type=_nonnegative_float,
+        default=DEFAULT_AUDIOSR_GUIDANCE_SCALE,
+        help="AudioSR guidance scale.",
+    )
+    parser.add_argument(
+        "--audiosr-seed",
+        type=int,
+        default=DEFAULT_AUDIOSR_SEED,
+        help="AudioSR sampling seed.",
+    )
+    parser.add_argument(
         "--list-presets",
         action="store_true",
         help="Print available preset names and style captions, then exit without loading a model.",
@@ -603,6 +802,10 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--apply cannot be combined with --audit-only.")
     if not args.verify_text.strip():
         raise ValueError("--verify-text must not be empty.")
+    if not 1 <= args.audiosr_steps <= 1000:
+        raise ValueError(f"--audiosr-steps must be between 1 and 1000, got {args.audiosr_steps}")
+    if not args.audiosr_device.strip():
+        raise ValueError("--audiosr-device must not be empty.")
     if args.list_presets:
         if args.audit_only or args.apply or args.voices is not None:
             raise ValueError(
@@ -623,6 +826,16 @@ def main(argv: list[str] | None = None) -> int:
         unknown = [name for name in selected if name not in spec_by_name]
         if unknown:
             raise ValueError(f"Unknown preset spec(s): {', '.join(unknown)}")
+
+    upscaler = AudioSRUpscaler(
+        model_name=args.audiosr_model,
+        device=args.audiosr_device,
+        ddim_steps=args.audiosr_steps,
+        sampler=args.audiosr_sampler,
+        guidance_scale=args.audiosr_guidance_scale,
+        seed=args.audiosr_seed,
+    )
+    _validate_audiosr_repo()
 
     scale_text = cfg.cfg_scale_text if args.cfg_scale_text is None else args.cfg_scale_text
     scale_speaker = (
@@ -703,19 +916,25 @@ def main(argv: list[str] | None = None) -> int:
             dt = time.monotonic() - t0
 
             best_i, best_sc, best_m = -1, -1e9, {}
+            best_wav = None
+            best_rate = 0
             for i, audio in enumerate(res.audios):
                 wav_np = audio.detach().cpu().float().squeeze(0).numpy()
-                metrics = measure_audio(wav_np, res.sample_rate)
-                sc = score_candidate(spec, metrics)
+                wav_np, wav_rate, metrics, sc = evaluate_audio(
+                    upscaler, spec, wav_np, res.sample_rate
+                )
                 if sc > best_sc:
                     best_i, best_sc, best_m = i, sc, metrics
+                    best_wav = wav_np
+                    best_rate = wav_rate
+            if best_wav is None:
+                raise RuntimeError(f"No candidate audio was produced for {name!r}")
 
-            best_wav = res.audios[best_i].detach().cpu().float().squeeze(0).numpy()
             rms = float(np.sqrt(np.mean(best_wav**2) + 1e-12))
             target_rms = 10 ** (-21.0 / 20.0) if spec.whisper else 10 ** (-17.5 / 20.0)
             gain = min(target_rms / rms, 0.98 / max(float(np.max(np.abs(best_wav))), 1e-6))
             ref_path = refs_dir / f"{name}.wav"
-            sf.write(ref_path, np.clip(best_wav * gain, -1.0, 1.0), res.sample_rate)
+            sf.write(ref_path, np.clip(best_wav * gain, -1.0, 1.0), best_rate)
 
             summary[name] = {
                 "picked_seed": base_seed + best_i * 100000,
@@ -771,9 +990,9 @@ def main(argv: list[str] | None = None) -> int:
 
         vres = runtime.synthesize(vreq, log_fn=None)
         wav_np = vres.audio.detach().cpu().float().squeeze(0).numpy()
+        wav_np, wav_rate, vm = upscale_and_measure(upscaler, wav_np, vres.sample_rate)
         vp = verify_dir / f"{name}.wav"
-        sf.write(vp, wav_np, vres.sample_rate)
-        vm = measure_audio(wav_np, vres.sample_rate)
+        sf.write(vp, wav_np, wav_rate)
         verify_grid.append((name, vp, vm))
         summary.setdefault(name, {})["verify_metrics"] = vm
         print(f"[{name:14s}] VER | {_format_metrics(vm)}", flush=True)

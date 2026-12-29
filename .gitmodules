@@ -1,0 +1,3 @@
+[submodule "speech_dispatcher/KG.versatile_audio_super_resolution"]
+	path = speech_dispatcher/KG.versatile_audio_super_resolution
+	url = https://github.com/nazodane/KG.versatile_audio_super_resolution.git

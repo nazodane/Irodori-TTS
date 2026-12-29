@@ -333,6 +333,323 @@ class ConfigAndMappingTests(unittest.TestCase):
             },
         )
 
+    def test_tune_voices_audiosr_cli_defaults_and_validation(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        parser = tune_voices.build_parser()
+        args = parser.parse_args([])
+        self.assertEqual(args.audiosr_model, "speech")
+        self.assertEqual(args.audiosr_device, "auto")
+        self.assertEqual(args.audiosr_steps, 50)
+        self.assertEqual(args.audiosr_sampler, "ddim")
+        self.assertEqual(args.audiosr_guidance_scale, 3.5)
+        self.assertEqual(args.audiosr_seed, 42)
+        with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
+            tune_voices.main(["--audiosr-steps", "0"])
+        with self.assertRaisesRegex(ValueError, "--audiosr-device"):
+            tune_voices.main(["--audiosr-device", "  "])
+        for bad in (
+            ["--audiosr-model", "other"],
+            ["--audiosr-sampler", "euler"],
+            ["--audiosr-guidance-scale", "-1"],
+            ["--audiosr-guidance-scale", "nan"],
+        ):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(bad)
+        with self.assertRaisesRegex(ValueError, "ddim_steps"):
+            tune_voices.AudioSRUpscaler(ddim_steps=0)
+        with self.assertRaisesRegex(ValueError, "guidance_scale"):
+            tune_voices.AudioSRUpscaler(guidance_scale=float("inf"))
+        with self.assertRaisesRegex(ValueError, "seed"):
+            tune_voices.AudioSRUpscaler(seed=True)  # type: ignore[arg-type]
+
+    def test_tune_voices_validates_local_audiosr_checkout(self) -> None:
+        from speech_dispatcher import tune_voices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(FileNotFoundError, "AudioSR repository not found"):
+                tune_voices._validate_audiosr_repo(root)
+            package = root / "audiosr"
+            package.mkdir()
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            self.assertEqual(tune_voices._validate_audiosr_repo(root), root.resolve())
+
+    def test_audiosr_upscaler_loads_once_and_processes_48k_audio(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        events: list[tuple[Any, ...]] = []
+        model = object()
+
+        def fake_build_model(*, model_name: str, device: str) -> object:
+            events.append(("build", model_name, device))
+            return model
+
+        def fake_super_resolution_batch(
+            actual_model: Any,
+            waveforms: list[Any],
+            *,
+            seed: int,
+            ddim_steps: int,
+            guidance_scale: float,
+            sampler: str,
+        ) -> list[Any]:
+            events.append(
+                (
+                    "batch",
+                    actual_model,
+                    seed,
+                    ddim_steps,
+                    guidance_scale,
+                    sampler,
+                    [wav.copy() for wav in waveforms],
+                )
+            )
+            return [wav + 0.5 for wav in waveforms]
+
+        upscaler = tune_voices.AudioSRUpscaler(
+            model_name="speech",
+            device="cpu",
+            ddim_steps=20,
+            sampler="dpmpp2m",
+            guidance_scale=2.5,
+            seed=7,
+        )
+        with patch.object(
+            tune_voices,
+            "_load_audiosr_components",
+            return_value=(fake_build_model, fake_super_resolution_batch),
+        ):
+            out1, rate1 = upscaler.upscale(np.array([0.1, -0.2], dtype=np.float32), 48000)
+            out2, rate2 = upscaler.upscale(np.array([0.3], dtype=np.float32), 48000)
+        self.assertEqual(rate1, 48000)
+        self.assertEqual(rate2, 48000)
+        np.testing.assert_allclose(out1, [0.6, 0.3], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(out2, [0.8], rtol=1e-6, atol=1e-6)
+        self.assertEqual(out1.dtype, np.float32)
+        self.assertEqual(events[0], ("build", "speech", "cpu"))
+        self.assertEqual(events[1][0], "batch")
+        self.assertIs(events[1][1], model)
+        self.assertEqual(events[1][2:6], (7, 20, 2.5, "dpmpp2m"))
+        self.assertEqual(len(events), 3)
+
+    def test_audiosr_upscaler_resamples_non_48k_input(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        captured: dict[str, int] = {}
+
+        def fake_super_resolution_batch(
+            model: Any, waveforms: list[Any], **kwargs: Any
+        ) -> list[Any]:
+            captured["length"] = len(waveforms[0])
+            return [waveforms[0]]
+
+        upscaler = tune_voices.AudioSRUpscaler()
+        with patch.object(
+            tune_voices,
+            "_load_audiosr_components",
+            return_value=(lambda **kwargs: object(), fake_super_resolution_batch),
+        ):
+            restored, rate = upscaler.upscale(np.zeros(2400, dtype=np.float32), 24000)
+        self.assertEqual(rate, 48000)
+        self.assertEqual(captured["length"], 4800)
+        self.assertEqual(len(restored), 4800)
+
+    def test_audiosr_upscaler_fails_loudly_on_bad_input_or_result(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        upscaler = tune_voices.AudioSRUpscaler()
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            upscaler.upscale(np.zeros(4, dtype=np.float32), 0)
+        with self.assertRaisesRegex(ValueError, "mono"):
+            upscaler.upscale(np.zeros((2, 4), dtype=np.float32), 48000)
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            upscaler.upscale(np.zeros(0, dtype=np.float32), 48000)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            upscaler.upscale(np.array([0.0, np.nan], dtype=np.float32), 48000)
+
+        bad_results = (
+            ([np.zeros(3, dtype=np.float32)], "changed the audio length"),
+            ([np.array([0.0, np.nan], dtype=np.float32)], "non-finite"),
+            ([], "unexpected result container"),
+        )
+
+        def make_loader(results: list[Any]) -> Any:
+            def load() -> tuple[Any, Any]:
+                return (
+                    lambda **kwargs: object(),
+                    lambda *args, **kwargs: results,
+                )
+
+            return load
+
+        for results, pattern in bad_results:
+            upscaler = tune_voices.AudioSRUpscaler()
+            with (
+                patch.object(
+                    tune_voices, "_load_audiosr_components", side_effect=make_loader(results)
+                ),
+                self.assertRaisesRegex(RuntimeError, pattern),
+            ):
+                upscaler.upscale(np.zeros(2, dtype=np.float32), 48000)
+
+    def test_tune_voices_super_resolves_before_measuring_and_scoring(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        events: list[tuple[Any, ...]] = []
+
+        class _FakeUpscaler:
+            def upscale(self, wav: Any, sample_rate: int) -> tuple[Any, int]:
+                events.append(("upscale", sample_rate, float(wav[0])))
+                return np.array([wav[0] + 1.0], dtype=np.float32), 48000
+
+        def fake_measure_audio(wav: Any, sr: int) -> dict[str, float]:
+            events.append(("measure", sr, float(wav[0])))
+            return {"duration": 1.0}
+
+        def fake_score_candidate(spec: Any, metrics: dict[str, float]) -> float:
+            events.append(("score", metrics["duration"]))
+            return 2.5
+
+        spec = tune_voices.PRESET_SPECS[0]
+        with (
+            patch.object(tune_voices, "measure_audio", side_effect=fake_measure_audio),
+            patch.object(tune_voices, "score_candidate", side_effect=fake_score_candidate),
+        ):
+            wav, sr, metrics, score = tune_voices.evaluate_audio(
+                _FakeUpscaler(), spec, np.array([1.0], dtype=np.float32), 24000
+            )
+        self.assertEqual([event[0] for event in events], ["upscale", "measure", "score"])
+        self.assertEqual(events[0], ("upscale", 24000, 1.0))
+        self.assertEqual(events[1], ("measure", 48000, 2.0))
+        self.assertEqual(events[2], ("score", 1.0))
+        self.assertEqual(sr, 48000)
+        self.assertEqual(float(wav[0]), 2.0)
+        self.assertEqual(metrics, {"duration": 1.0})
+        self.assertEqual(score, 2.5)
+
+    def test_tune_voices_super_resolves_before_saving_ref_and_verify_wavs(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        from speech_dispatcher import tune_voices
+
+        events: list[tuple[Any, ...]] = []
+
+        class _FakeUpscaler:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+            def upscale(self, wav: Any, sample_rate: int) -> tuple[Any, int]:
+                events.append(("upscale", sample_rate, round(float(wav[0]), 2)))
+                return np.full_like(wav, -0.5, dtype=np.float32), 48000
+
+        class _FakeRuntime:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def synthesize(self, req: Any, log_fn: Any = None) -> Any:
+                self.calls += 1
+                if self.calls == 1:
+                    audios = [
+                        torch.full((1, 32), 0.1, dtype=torch.float32),
+                        torch.full((1, 32), 0.2, dtype=torch.float32),
+                    ]
+                    return SimpleNamespace(audios=audios, sample_rate=24000)
+                audio = torch.full((1, 32), 0.3, dtype=torch.float32)
+                return SimpleNamespace(audio=audio, sample_rate=24000)
+
+        runtime = _FakeRuntime()
+
+        class _FakeInferenceRuntime:
+            @classmethod
+            def from_key(cls, key: Any) -> _FakeRuntime:
+                return runtime
+
+        def fake_measure(wav: Any, sr: int) -> dict[str, float]:
+            events.append(("measure", sr, round(float(wav[0]), 2)))
+            return {
+                "dur": 1.0,
+                "yin_f0": 100.0,
+                "cep_f0": 100.0,
+                "iqr_st": 1.0,
+                "periodic": 50.0,
+                "cent": 1000.0,
+                "e_low": 20.0,
+                "e_pres": 20.0,
+                "e_hf": 10.0,
+                "e_air": 1.0,
+                "rms_db": -20.0,
+            }
+
+        def fake_score(spec: Any, metrics: dict[str, Any]) -> float:
+            events.append(("score", metrics["dur"]))
+            return 1.0
+
+        cfg = ServerConfig.from_dict({"voices": {"default": {}}})
+        fake_runtime_module = SimpleNamespace(
+            InferenceRuntime=_FakeInferenceRuntime,
+            RuntimeKey=lambda **kwargs: kwargs,
+            SamplingRequest=lambda **kwargs: SimpleNamespace(**kwargs),
+            default_runtime_device=lambda: "cpu",
+            download_hf_checkpoint=lambda repo: "/tmp/fake-checkpoint.pt",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "out"
+            with (
+                patch.dict(sys.modules, {"irodori_tts.inference_runtime": fake_runtime_module}),
+                patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
+                patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
+                patch.object(tune_voices, "AudioSRUpscaler", _FakeUpscaler),
+                patch.object(tune_voices, "measure_audio", side_effect=fake_measure),
+                patch.object(tune_voices, "score_candidate", side_effect=fake_score),
+            ):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = tune_voices.main(
+                        [
+                            "--voices",
+                            "default",
+                            "--candidates",
+                            "2",
+                            "--output-dir",
+                            str(output_dir),
+                            "--no-grid",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                events,
+                [
+                    ("upscale", 24000, 0.1),
+                    ("measure", 48000, -0.5),
+                    ("score", 1.0),
+                    ("upscale", 24000, 0.2),
+                    ("measure", 48000, -0.5),
+                    ("score", 1.0),
+                    ("upscale", 24000, 0.3),
+                    ("measure", 48000, -0.5),
+                ],
+            )
+            for wav_path in (
+                output_dir / "refs" / "default.wav",
+                output_dir / "verify" / "default.wav",
+            ):
+                data, sr = sf.read(wav_path, dtype="float32")
+                self.assertEqual(sr, 48000)
+                self.assertEqual(len(data), 32)
+                self.assertLess(float(np.max(data)), 0.0)
+            summary = json.loads((output_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["default"]["picked_seed"], 12000)
+            self.assertEqual(summary["default"]["verify_metrics"]["dur"], 1.0)
+
     def test_server_cli_overrides_and_check_config(self) -> None:
         from speech_dispatcher import server as spd_server
 

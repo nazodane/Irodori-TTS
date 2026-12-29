@@ -139,6 +139,8 @@ explicit = true
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Local AudioSR checkout used by speech_dispatcher/tune_voices.py keeps its own style.
+extend-exclude = ["speech_dispatcher/KG.versatile_audio_super_resolution"]
 
 [tool.ruff.lint]
 select = [
