@@ -332,11 +332,38 @@ PRESET_SPECS: list[PresetSpec] = [
 ]
 
 
+def artifact_penalty(metrics: dict[str, float]) -> float:
+    """Penalize clicks/pops and metallic or buzzy artifacts (higher is worse).
+
+    The thresholds leave natural speech and whispers unpenalized. Click events are
+    isolated high-frequency impulses; spectral flatness catches noise-like buzz or
+    quantization, while high-band concentration and stability catch ringing or
+    metallic resonances that do not move like natural formants.
+    """
+    penalty = 0.0
+    click_rate = max(0.0, float(metrics["click_rate"]))
+    if click_rate > 0.0:
+        penalty += min(click_rate * 15.0, 30.0)
+
+    flatness = max(0.0, float(metrics["spectral_flatness"]))
+    if flatness > 0.04:
+        penalty += min((flatness - 0.04) * 120.0, 24.0)
+
+    concentration = max(0.0, float(metrics["hf_concentration"]))
+    if concentration > 0.88:
+        penalty += min((concentration - 0.88) * 90.0, 18.0)
+
+    stability = max(0.0, float(metrics["hf_stability"]))
+    if stability > 0.88:
+        penalty += min((stability - 0.88) * 50.0, 12.0)
+    return round(penalty, 2)
+
+
 def score_candidate(spec: PresetSpec, metrics: dict[str, float]) -> float:
     """Score measured acoustic metrics against ``spec`` (higher is better)."""
     import math
 
-    score = 0.0
+    score = -artifact_penalty(metrics)
     if metrics["dur"] < 2.8 or metrics["dur"] > 9.5:
         score -= 4.0
 
@@ -398,8 +425,39 @@ def score_candidate(spec: PresetSpec, metrics: dict[str, float]) -> float:
     return round(score, 2)
 
 
+def _measure_click_rate(wav: Any, sr: int) -> float:
+    """Return isolated high-frequency transient events per second (pops and clicks)."""
+    import numpy as np
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    from scipy.signal import butter, sosfiltfilt
+
+    if wav.size < 64:
+        return 0.0
+    # AudioSR output has little speech energy above 12 kHz; an isolated impulse there is
+    # a click. At lower sample rates keep the cutoff below Nyquist.
+    cutoff = min(12000.0, float(sr) * 0.3)
+    sos = butter(4, cutoff / (float(sr) / 2.0), btype="highpass", output="sos")
+    high = sosfiltfilt(sos, wav).astype(np.float32)
+    abs_high = np.abs(high)
+    local_window = max(1, int(round(sr * 0.010)))
+    local_rms = np.sqrt(uniform_filter1d(high * high, size=local_window, mode="nearest") + 1e-12)
+    global_rms = float(np.sqrt(np.mean(wav * wav)) + 1e-12)
+    radius = max(1, int(round(sr * 0.005)))
+    local_peak = maximum_filter1d(abs_high, size=2 * radius + 1, mode="nearest")
+    peaks = (abs_high >= local_peak) & (abs_high > 8.0 * local_rms) & (abs_high > 0.02 * global_rms)
+    indices = np.flatnonzero(peaks)
+    events = 0
+    last = -(10**9)
+    gap = max(1, int(round(sr * 0.005)))
+    for index in indices:
+        if index - last > gap:
+            events += 1
+        last = index
+    return float(events) / (len(wav) / float(sr))
+
+
 def measure_audio(wav: Any, sr: int) -> dict[str, float]:
-    """Compute F0 (YIN and cepstrum), intonation spread, periodicity, and spectral energy bands."""
+    """Compute acoustic quality metrics: pitch, spectrum, and artifact indicators."""
     import librosa
     import numpy as np
 
@@ -454,6 +512,36 @@ def measure_audio(wav: Any, sr: int) -> dict[str, float]:
     e_hf = 100.0 * float(np.sum(stft_pow[(fr >= 3500) & (fr < 8000)])) / tot
     e_air = 100.0 * float(np.sum(stft_pow[fr >= 8000])) / tot
 
+    # Flatness catches noise-like buzz and quantization. Restrict it to the speech band
+    # and active frames so silence does not dominate.
+    active_stft = active[: stft_pow.shape[1]]
+    if not np.any(active_stft):
+        active_stft = np.ones(stft_pow.shape[1], dtype=bool)
+    flat_mask = (fr >= 100.0) & (fr < min(12000.0, sr / 2.0))
+    flat_band = stft_pow[flat_mask][:, active_stft]
+    flat_gm = np.exp(np.mean(np.log(flat_band + 1e-12), axis=0))
+    flat_am = np.mean(flat_band, axis=0) + 1e-12
+    spectral_flatness = float(np.median(flat_gm / flat_am)) if flat_band.size else 0.0
+
+    # Metallic ring: narrow spectral lines in 2-8 kHz that stay at the same frequencies
+    # across frames. Natural speech formants move, so its concentration/stability is lower.
+    hf_mask = (fr >= 2000.0) & (fr < min(8000.0, sr / 2.0))
+    hf_band = stft_pow[hf_mask]
+    if hf_band.size:
+        hf_total = np.sum(hf_band, axis=0) + 1e-12
+        top_count = max(1, hf_band.shape[0] // 20)
+        hf_top = np.sort(hf_band, axis=0)[-top_count:].sum(axis=0) / hf_total
+        hf_concentration = float(np.median(hf_top[active_stft]))
+        hf_norm = hf_band / (np.sqrt(np.sum(hf_band * hf_band, axis=0, keepdims=True)) + 1e-12)
+        adjacent_active = active_stft[1:] & active_stft[:-1]
+        similarities = np.sum(hf_norm[:, 1:] * hf_norm[:, :-1], axis=0)
+        hf_stability = (
+            float(np.median(similarities[adjacent_active])) if np.any(adjacent_active) else 0.0
+        )
+    else:
+        hf_concentration = 0.0
+        hf_stability = 0.0
+
     return {
         "dur": round(dur, 2),
         "yin_f0": round(yin_f0, 1),
@@ -468,6 +556,10 @@ def measure_audio(wav: Any, sr: int) -> dict[str, float]:
         "e_hf": round(e_hf, 1),
         "e_air": round(e_air, 2),
         "rms_db": round(float(np.median(rms_db[active])), 1),
+        "click_rate": round(_measure_click_rate(wav, sr), 2),
+        "spectral_flatness": round(spectral_flatness, 4),
+        "hf_concentration": round(hf_concentration, 3),
+        "hf_stability": round(hf_stability, 3),
     }
 
 
@@ -720,7 +812,8 @@ def save_spectrogram_grid(items: list[tuple[str, Path, dict[str, float]]], out_p
         ax.set_title(
             f"{name} | F0={m['yin_f0']:.0f}/{m['cep_f0']:.0f}Hz iqr={m['iqr_st']:.1f}st "
             f"| p={m['periodic']:.0f}% | c={m['cent']:.0f}Hz "
-            f"| low={m['e_low']:.0f}% pres={m['e_pres']:.0f}% hf={m['e_hf']:.0f}% | {m['dur']:.2f}s",
+            f"| low={m['e_low']:.0f}% pres={m['e_pres']:.0f}% hf={m['e_hf']:.0f}% "
+            f"| art={artifact_penalty(m):.1f} | {m['dur']:.2f}s",
             fontsize=8.5,
         )
     for idx in range(len(items), rows * cols):
@@ -736,7 +829,9 @@ def _format_metrics(m: dict[str, float]) -> str:
         f"F0={m['yin_f0']:5.1f}/{m['cep_f0']:5.1f} iqr={m['iqr_st']:4.2f}st "
         f"p={m['periodic']:4.1f}% c={m['cent']:4.0f} "
         f"low={m['e_low']:4.1f}% pres={m['e_pres']:4.1f}% hf={m['e_hf']:4.1f}% "
-        f"rms={m['rms_db']:+5.1f}dB dur={m['dur']:.2f}s"
+        f"rms={m['rms_db']:+5.1f}dB dur={m['dur']:.2f}s "
+        f"click={m['click_rate']:.2f}/s sf={m['spectral_flatness']:.3f} "
+        f"art={artifact_penalty(m):.1f}"
     )
 
 

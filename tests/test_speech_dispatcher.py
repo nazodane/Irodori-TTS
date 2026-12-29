@@ -218,6 +218,10 @@ class ConfigAndMappingTests(unittest.TestCase):
             "e_hf": 18.0,
             "e_air": 2.0,
             "rms_db": -20.0,
+            "click_rate": 0.0,
+            "spectral_flatness": 0.02,
+            "hf_concentration": 0.55,
+            "hf_stability": 0.78,
         }
         bad_boomy = {
             **good_whisper,
@@ -247,12 +251,70 @@ class ConfigAndMappingTests(unittest.TestCase):
             "e_hf": 2.0,
             "e_air": 0.2,
             "rms_db": -17.0,
+            "click_rate": 0.0,
+            "spectral_flatness": 0.001,
+            "hf_concentration": 0.65,
+            "hf_stability": 0.76,
         }
         high_male = {**good_male, "yin_f0": 185.0, "cep_f0": 185.0}
         self.assertGreater(
             tune_voices.score_candidate(male_spec, good_male),
             tune_voices.score_candidate(male_spec, high_male),
         )
+        self.assertEqual(tune_voices.artifact_penalty(good_male), 0.0)
+        for artifact in (
+            {"click_rate": 0.5},
+            {"spectral_flatness": 0.12},
+            {"hf_concentration": 0.97},
+            {"hf_stability": 0.96},
+        ):
+            bad = {**good_male, **artifact}
+            self.assertGreater(tune_voices.artifact_penalty(bad), 0.0)
+            self.assertLess(
+                tune_voices.score_candidate(male_spec, bad),
+                tune_voices.score_candidate(male_spec, good_male),
+            )
+
+    def test_tune_voices_measure_audio_detects_clicks_and_metallic_artifacts(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        sr = 48000
+        t = np.arange(sr * 2) / sr
+        f0 = 150.0 + 20.0 * np.sin(2 * np.pi * 1.3 * t)
+        phase = 2 * np.pi * np.cumsum(f0) / sr
+        clean = np.zeros_like(t)
+        for k in range(1, 25):
+            amp = 0.08 / (k**0.6) * (0.5 + 0.5 * np.sin(2 * np.pi * (0.7 + 0.1 * k) * t + k))
+            clean += amp * np.sin(k * phase)
+        clean = (clean * (0.5 + 0.5 * np.sin(2 * np.pi * 2 * t) ** 2)).astype(np.float32)
+
+        clean_metrics = tune_voices.measure_audio(clean, sr)
+        self.assertEqual(clean_metrics["click_rate"], 0.0)
+        self.assertEqual(tune_voices.artifact_penalty(clean_metrics), 0.0)
+
+        clicky = clean.copy()
+        clicky[sr] += 0.2
+        click_metrics = tune_voices.measure_audio(clicky, sr)
+        self.assertGreater(click_metrics["click_rate"], 0.0)
+        self.assertGreater(tune_voices.artifact_penalty(click_metrics), 0.0)
+
+        rng = np.random.default_rng(1)
+        noisy = clean + 0.03 * rng.normal(size=len(clean)).astype(np.float32)
+        noise_metrics = tune_voices.measure_audio(noisy, sr)
+        self.assertGreater(noise_metrics["spectral_flatness"], clean_metrics["spectral_flatness"])
+        self.assertGreater(tune_voices.artifact_penalty(noise_metrics), 0.0)
+
+        metallic = (
+            clean
+            + 0.06 * np.sin(2 * np.pi * 3100 * t).astype(np.float32)
+            + 0.05 * np.sin(2 * np.pi * 4700 * t).astype(np.float32)
+        )
+        metallic_metrics = tune_voices.measure_audio(metallic, sr)
+        self.assertGreater(metallic_metrics["hf_concentration"], 0.88)
+        self.assertGreater(metallic_metrics["hf_stability"], 0.88)
+        self.assertGreater(tune_voices.artifact_penalty(metallic_metrics), 0.0)
 
     def test_tune_voices_rejects_invalid_cli_before_loading_model(self) -> None:
         from speech_dispatcher import tune_voices
@@ -681,6 +743,10 @@ class ConfigAndMappingTests(unittest.TestCase):
                 "e_hf": 10.0,
                 "e_air": 1.0,
                 "rms_db": -20.0,
+                "click_rate": 0.0,
+                "spectral_flatness": 0.001,
+                "hf_concentration": 0.65,
+                "hf_stability": 0.76,
             }
 
         def fake_score(spec: Any, metrics: dict[str, Any]) -> float:
