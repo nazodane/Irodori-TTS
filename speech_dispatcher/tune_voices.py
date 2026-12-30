@@ -1293,10 +1293,28 @@ def main(argv: list[str] | None = None) -> int:
             best_wav = None
             best_rate = 0
             rejected_muffled = 0
+            rejected_aadd = 0
             for i, audio in enumerate(res.audios):
-                wav_np = audio.detach().cpu().float().squeeze(0).numpy()
+                raw_wav = audio.detach().cpu().float().squeeze(0).numpy()
+                pre_path = refs_dir / "tmp_pre.wav"
+                sf.write(pre_path, np.clip(raw_wav, -1.0, 1.0), res.sample_rate)
+
+                # Reject degraded raw generation before AudioSR spends time on
+                # it and before restoration can mask or reshape the artifact.
+                candidate_aadd_pre = diagnose_audio_aadd(pre_path)
+                if candidate_aadd_pre.get("available") and len(
+                    candidate_aadd_pre.get("detected", {})
+                ):
+                    rejected_aadd += 1
+                    print(
+                        f"[{name:14s}] #{i} rejected by AADD before AudioSR: "
+                        f"{', '.join(candidate_aadd_pre.get('detected', {}))}",
+                        flush=True,
+                    )
+                    continue
+
                 wav_np, wav_rate, metrics, sc = evaluate_audio(
-                    upscaler, spec, wav_np, res.sample_rate
+                    upscaler, spec, raw_wav, res.sample_rate
                 )
                 ref_path = refs_dir / "tmp.wav"
                 rms = float(np.sqrt(np.mean(wav_np**2) + 1e-12))
@@ -1305,10 +1323,17 @@ def main(argv: list[str] | None = None) -> int:
 
                 sf.write(ref_path, np.clip(wav_np * gain, -1.0, 1.0), wav_rate)
 
-                # AADD degradation diagnosis on the candidates.
+                # Also check the restored candidate for artifacts introduced or
+                # exposed by AudioSR.
                 candidate_aadd = diagnose_audio_aadd(ref_path)
 
                 if candidate_aadd.get("available") and len(candidate_aadd.get("detected", {})):
+                    rejected_aadd += 1
+                    print(
+                        f"[{name:14s}] #{i} rejected by AADD after AudioSR: "
+                        f"{', '.join(candidate_aadd.get('detected', {}))}",
+                        flush=True,
+                    )
                     continue
 
                 # Muffled or hollow candidates are rejected outright rather than
@@ -1330,10 +1355,20 @@ def main(argv: list[str] | None = None) -> int:
                     best_wav = wav_np
                     best_rate = wav_rate
             if best_wav is None:
-                if rejected_muffled:
+                if rejected_muffled and not rejected_aadd:
                     raise RuntimeError(
                         f"All candidates for {name!r} were rejected as muffled "
                         f"({rejected_muffled} of {len(res.audios)})"
+                    )
+                if rejected_aadd or rejected_muffled:
+                    reasons = []
+                    if rejected_aadd:
+                        reasons.append(f"{rejected_aadd} by AADD")
+                    if rejected_muffled:
+                        reasons.append(f"{rejected_muffled} as muffled")
+                    raise RuntimeError(
+                        f"All candidates for {name!r} were rejected "
+                        f"({', '.join(reasons)} of {len(res.audios)})"
                     )
                 raise RuntimeError(f"No candidate audio was produced for {name!r}")
 

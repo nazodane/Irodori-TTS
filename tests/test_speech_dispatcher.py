@@ -1230,6 +1230,54 @@ class ConfigAndMappingTests(unittest.TestCase):
             summary3 = json.loads((out3 / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary3["default"]["verify_warning"], "muffled on verification")
 
+            # AADD rejection happens before AudioSR too, so a degraded raw
+            # candidate is skipped without upscaling it.
+            runtime.calls = 0
+            upscaled_values: list[float] = []
+
+            class _RecordingUpscaler(_FakeUpscaler):
+                def upscale(self, wav: Any, sample_rate: int) -> tuple[Any, int]:
+                    upscaled_values.append(round(float(wav[0]), 2))
+                    return super().upscale(wav, sample_rate)
+
+            out4 = Path(tmp) / "out4"
+            aadd_results = [
+                {"available": True, "detected": {"noise": 1}},
+                {"available": False},
+                {"available": False},
+            ]
+            with (
+                patch.dict(sys.modules, {"irodori_tts.inference_runtime": fake_runtime_module}),
+                patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
+                patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
+                patch.object(tune_voices, "AudioSRUpscaler", _RecordingUpscaler),
+                patch.object(tune_voices, "measure_audio", return_value=good_metrics),
+                patch.object(tune_voices, "score_candidate", return_value=1.0),
+                patch.object(
+                    tune_voices,
+                    "diagnose_audio_aadd",
+                    side_effect=aadd_results,
+                ),
+            ):
+                with contextlib.redirect_stdout(io.StringIO()) as out4_text:
+                    rc4 = tune_voices.main(
+                        [
+                            "--voices",
+                            "default",
+                            "--candidates",
+                            "2",
+                            "--output-dir",
+                            str(out4),
+                            "--no-grid",
+                        ]
+                    )
+            self.assertEqual(rc4, 0)
+            self.assertIn("rejected by AADD before AudioSR", out4_text.getvalue())
+            self.assertNotIn(0.1, upscaled_values)
+            self.assertEqual(upscaled_values, [0.9, 0.3])
+            summary4 = json.loads((out4 / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary4["default"]["picked_seed"], 112000)
+
     def test_server_cli_overrides_and_check_config(self) -> None:
         from speech_dispatcher import server as spd_server
 
