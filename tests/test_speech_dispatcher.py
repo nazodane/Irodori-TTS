@@ -1185,6 +1185,50 @@ class ConfigAndMappingTests(unittest.TestCase):
                         ]
                     )
 
+            # A clear reference whose verification turns muffled must also be
+            # rejected and must not be copied by --apply.
+            runtime.calls = 0
+
+            def fake_measure_verify_muffled(wav: Any, sr: int) -> dict[str, float]:
+                return muffled_metrics if abs(float(wav[0]) - 0.3) < 1e-3 else good_metrics
+
+            voices_dir = Path(tmp) / "voices"
+            out3 = Path(tmp) / "out3"
+            with (
+                patch.dict(sys.modules, {"irodori_tts.inference_runtime": fake_runtime_module}),
+                patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
+                patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
+                patch.object(tune_voices, "AudioSRUpscaler", _FakeUpscaler),
+                patch.object(tune_voices, "measure_audio", side_effect=fake_measure_verify_muffled),
+                patch.object(tune_voices, "score_candidate", return_value=1.0),
+                patch.object(tune_voices, "DEFAULT_VOICES_DIR", voices_dir),
+                patch.object(
+                    tune_voices,
+                    "diagnose_audio_aadd",
+                    return_value={"available": False},
+                ),
+            ):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()) as out3_text,
+                    self.assertRaisesRegex(RuntimeError, "Verification rejected muffled"),
+                ):
+                    tune_voices.main(
+                        [
+                            "--voices",
+                            "default",
+                            "--candidates",
+                            "2",
+                            "--output-dir",
+                            str(out3),
+                            "--no-grid",
+                            "--apply",
+                        ]
+                    )
+            self.assertIn("VER rejected (muffled)", out3_text.getvalue())
+            self.assertFalse((voices_dir / "default.wav").exists())
+            summary3 = json.loads((out3 / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary3["default"]["rejected"], "muffled on verification")
+
     def test_server_cli_overrides_and_check_config(self) -> None:
         from speech_dispatcher import server as spd_server
 

@@ -1353,13 +1353,8 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-            if args.apply:
-                DEFAULT_VOICES_DIR.mkdir(parents=True, exist_ok=True)
-                dest = DEFAULT_VOICES_DIR / f"{name}.wav"
-                shutil.copy2(ref_path, dest)
-                print(f"Copied {dest}", flush=True)
-
     print("\n=== VERIFY ON UNSEEN SENTENCE ===", flush=True)
+    rejected_muffled_verify: list[str] = []
     for name in selected:
         if args.audit_only:
             profile = cfg.voices[name]
@@ -1405,6 +1400,24 @@ def main(argv: list[str] | None = None) -> int:
         summary.setdefault(name, {})["verify_metrics"] = vm
         print(f"[{name:14s}] VER | {_format_metrics(vm)}", flush=True)
 
+        # A reference can pass candidate selection yet produce a muffled voice
+        # on an unseen sentence. Reject that voice before applying it so a
+        # muffled verification never replaces the working preset.
+        if muffle_penalty(vm) > 0.0:
+            summary[name]["rejected"] = "muffled on verification"
+            rejected_muffled_verify.append(name)
+            print(
+                f"[{name:14s}] VER rejected (muffled): muf={muffle_penalty(vm):.1f}",
+                flush=True,
+            )
+            continue
+
+        if args.apply and not args.audit_only:
+            DEFAULT_VOICES_DIR.mkdir(parents=True, exist_ok=True)
+            dest = DEFAULT_VOICES_DIR / f"{name}.wav"
+            shutil.copy2(refs_dir / f"{name}.wav", dest)
+            print(f"Copied {dest}", flush=True)
+
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -1412,6 +1425,10 @@ def main(argv: list[str] | None = None) -> int:
         grid_path = out_dir / "verify_grid.png"
         save_spectrogram_grid(verify_grid, grid_path)
         print(f"Saved spectrogram grid: {grid_path}", flush=True)
+    if rejected_muffled_verify:
+        raise RuntimeError(
+            "Verification rejected muffled voice(s): " + ", ".join(rejected_muffled_verify)
+        )
     return 0
 
 
