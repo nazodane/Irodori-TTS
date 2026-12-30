@@ -292,6 +292,22 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.score_candidate(male_spec, good_male),
         )
 
+    def test_girl_reference_voice_matches_preset_parameters(self) -> None:
+        import soundfile as sf
+
+        from speech_dispatcher import tune_voices
+
+        spec = next(s for s in tune_voices.PRESET_SPECS if s.name == "girl")
+        wav, sr = sf.read(REPO_ROOT / "speech_dispatcher" / "voices" / "girl.wav", dtype="float32")
+        metrics = tune_voices.measure_audio(wav, sr)
+        self.assertAlmostEqual(spec.f0_target, 348.0)
+        self.assertLessEqual(abs(metrics["cep_f0"] - spec.f0_target), spec.f0_tol)
+        self.assertGreaterEqual(metrics["cent"], spec.cent_min)
+        self.assertLessEqual(metrics["cent"], spec.cent_max)
+        self.assertLessEqual(metrics["e_low"], spec.e_low_max)
+        self.assertEqual(tune_voices.muffle_penalty(metrics), 0.0)
+        self.assertEqual(tune_voices.artifact_penalty(metrics), 0.0)
+
     def test_tune_voices_measure_audio_detects_clicks_and_metallic_artifacts(self) -> None:
         import numpy as np
 
