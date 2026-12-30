@@ -36,15 +36,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from speech_dispatcher.aadd_diagnostics import diagnose_audio_aadd  # noqa: E402
 from speech_dispatcher.config import (  # noqa: E402
     ServerConfig,
     apply_text_prefix,
     default_precision_for_device,
-)
-
-from speech_dispatcher.aadd_diagnostics import (
-    diagnose_audio_aadd,
-    save_aadd_report,
 )
 
 DEFAULT_VERIFY_TEXT = "本日は晴天なり。設定が正しく反映されているか、確認しています。"
@@ -64,6 +60,10 @@ DEFAULT_AUDIOSR_SEED = 42
 # low-pass there matches AudioSR's low-pass training condition and removes
 # unfamiliar high-frequency cutoff holes before AudioSR estimates its cutoff.
 DEFAULT_AUDIOSR_LOWPASS_HZ = 12000.0
+# AudioSR's generated band overshoots by 10-28 dB (harsh high end and hiss in
+# pauses). The checkout ships a learned envelope calibration that tempers it.
+DEFAULT_AUDIOSR_CALIBRATION = "bundled"
+AUDIOSR_CALIBRATION_OFF = "off"
 
 
 @dataclass(frozen=True)
@@ -584,8 +584,8 @@ def _validate_audiosr_repo(repo_dir: Path | str | None = None) -> Path:
     return repo
 
 
-def _load_audiosr_components() -> tuple[Any, Any]:
-    """Import build_model and super_resolution_batch from the local AudioSR checkout."""
+def _import_audiosr() -> Any:
+    """Import the audiosr package from the local checkout and verify its origin."""
     repo = _validate_audiosr_repo()
     repo_str = str(repo)
     if sys.path[:1] != [repo_str]:
@@ -599,9 +599,66 @@ def _load_audiosr_components() -> tuple[Any, Any]:
         raise RuntimeError(
             f"Imported audiosr from {module_file!r}, expected the checkout at {repo / 'audiosr'}"
         )
+    return audiosr
+
+
+def _load_audiosr_components() -> tuple[Any, Any]:
+    """Import build_model and super_resolution_batch from the local AudioSR checkout."""
+    _import_audiosr()
     from audiosr import build_model, super_resolution_batch
 
     return build_model, super_resolution_batch
+
+
+def _load_audiosr_calibration(calibration: str) -> tuple[Any, Any]:
+    """Return the AudioSR calibration module and loaded envelope predictor."""
+    if calibration == AUDIOSR_CALIBRATION_OFF:
+        raise ValueError("calibration is disabled; do not load it")
+    _import_audiosr()
+    from audiosr import calibration as calibration_module
+
+    path = (
+        calibration_module.bundled_calibration_path()
+        if calibration == DEFAULT_AUDIOSR_CALIBRATION
+        else calibration
+    )
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"AudioSR calibration file not found: {path}")
+    return calibration_module, calibration_module.load_calibration(path)
+
+
+def _apply_audiosr_calibration(
+    calibration_module: Any,
+    calibration_model: Any,
+    restored: Any,
+    source: Any,
+) -> Any:
+    """Temper AudioSR's generated band with the learned envelope calibration."""
+    import numpy as np
+    import torch
+
+    source_array = np.asarray(source, dtype=np.float32)
+    if source_array.shape != restored.shape:
+        raise RuntimeError(
+            f"Calibration source shape {source_array.shape} does not match "
+            f"AudioSR output shape {restored.shape}"
+        )
+    if not np.all(np.isfinite(source_array)):
+        raise RuntimeError("Calibration source contains non-finite samples")
+    with torch.no_grad():
+        calibrated = calibration_module.apply_calibration(
+            torch.from_numpy(np.ascontiguousarray(restored)).unsqueeze(0),
+            torch.from_numpy(np.ascontiguousarray(source_array)).unsqueeze(0),
+            calibration_model,
+        )
+    output = calibrated.squeeze(0).to(dtype=torch.float32).cpu().numpy()
+    if output.shape != restored.shape:
+        raise RuntimeError(
+            f"AudioSR calibration changed audio shape from {restored.shape} to {output.shape}"
+        )
+    if not np.all(np.isfinite(output)):
+        raise RuntimeError("AudioSR calibration produced non-finite samples")
+    return output
 
 
 def _resolve_audiosr_device(device: str) -> Any:
@@ -677,6 +734,7 @@ class AudioSRUpscaler:
         guidance_scale: float = DEFAULT_AUDIOSR_GUIDANCE_SCALE,
         seed: int = DEFAULT_AUDIOSR_SEED,
         lowpass_hz: float = DEFAULT_AUDIOSR_LOWPASS_HZ,
+        calibration: str = DEFAULT_AUDIOSR_CALIBRATION,
     ) -> None:
         if model_name not in AUDIOSR_MODEL_NAMES:
             raise ValueError(f"model_name must be one of {AUDIOSR_MODEL_NAMES}, got {model_name!r}")
@@ -713,6 +771,14 @@ class AudioSRUpscaler:
                 f"lowpass_hz must be finite and between 0 and {AUDIOSR_SAMPLE_RATE / 2.0:g} Hz, "
                 f"got {lowpass_hz!r}"
             )
+        if not isinstance(calibration, str) or not calibration.strip():
+            raise ValueError(f"calibration must be a non-empty string, got {calibration!r}")
+        calibration = calibration.strip()
+        if calibration not in (DEFAULT_AUDIOSR_CALIBRATION, AUDIOSR_CALIBRATION_OFF):
+            calibration_path = Path(calibration).expanduser()
+            if not calibration_path.is_file():
+                raise FileNotFoundError(f"AudioSR calibration file not found: {calibration}")
+            calibration = str(calibration_path.resolve())
         self.model_name = model_name
         self.device = device.strip()
         self.ddim_steps = ddim_steps
@@ -720,8 +786,11 @@ class AudioSRUpscaler:
         self.guidance_scale = float(guidance_scale)
         self.seed = seed
         self.lowpass_hz = float(lowpass_hz)
+        self.calibration = calibration
         self._model: Any = None
         self._super_resolution_batch: Any = None
+        self._calibration_module: Any = None
+        self._calibration_model: Any = None
         self._model_device: Any = None
         self._weights_parked = False
 
@@ -734,9 +803,15 @@ class AudioSRUpscaler:
             raise RuntimeError(
                 f"AudioSR build_model returned a non-movable model of type {type(model).__name__}"
             )
+        calibration_module = None
+        calibration_model = None
+        if self.calibration != AUDIOSR_CALIBRATION_OFF:
+            calibration_module, calibration_model = _load_audiosr_calibration(self.calibration)
         self._model = model
         self._model_device = _resolve_audiosr_device(self.device)
         self._super_resolution_batch = super_resolution_batch
+        self._calibration_module = calibration_module
+        self._calibration_model = calibration_model
 
     def park_weights(self) -> None:
         """Move AudioSR weights to CPU so Irodori-TTS can use the same GPU alone."""
@@ -804,6 +879,13 @@ class AudioSRUpscaler:
             )
         if not np.all(np.isfinite(restored)):
             raise RuntimeError("AudioSR returned non-finite samples")
+        if self._calibration_module is not None:
+            restored = _apply_audiosr_calibration(
+                self._calibration_module,
+                self._calibration_model,
+                restored,
+                audio,
+            )
         return restored, AUDIOSR_SAMPLE_RATE
 
 
@@ -973,6 +1055,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Low-pass cutoff in Hz applied before AudioSR (between 0 and 24000).",
     )
     parser.add_argument(
+        "--audiosr-calibration",
+        default=DEFAULT_AUDIOSR_CALIBRATION,
+        help=(
+            "AudioSR output calibration: 'bundled' (default), 'off', or a path "
+            "to a trained calibration file."
+        ),
+    )
+    parser.add_argument(
         "--list-presets",
         action="store_true",
         help="Print available preset names and style captions, then exit without loading a model.",
@@ -1057,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
         guidance_scale=args.audiosr_guidance_scale,
         seed=args.audiosr_seed,
         lowpass_hz=args.audiosr_lowpass_hz,
+        calibration=args.audiosr_calibration,
     )
     _validate_audiosr_repo()
 
@@ -1155,7 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
                 wav_np, wav_rate, metrics, sc = evaluate_audio(
                     upscaler, spec, wav_np, res.sample_rate
                 )
-                ref_path = refs_dir / f"tmp.wav"
+                ref_path = refs_dir / "tmp.wav"
                 rms = float(np.sqrt(np.mean(wav_np**2) + 1e-12))
                 target_rms = 10 ** (-21.0 / 20.0) if spec.whisper else 10 ** (-17.5 / 20.0)
                 gain = min(target_rms / rms, 0.98 / max(float(np.max(np.abs(wav_np))), 1e-6))
@@ -1165,7 +1256,7 @@ def main(argv: list[str] | None = None) -> int:
                 # AADD degradation diagnosis on the candidates.
                 candidate_aadd = diagnose_audio_aadd(ref_path)
 
-                if candidate_aadd.get("available") and len(candidate_aadd.get('detected', {})):
+                if candidate_aadd.get("available") and len(candidate_aadd.get("detected", {})):
                     continue
 
                 if sc > best_sc:

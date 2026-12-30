@@ -407,6 +407,7 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertEqual(args.audiosr_guidance_scale, 3.5)
         self.assertEqual(args.audiosr_seed, 42)
         self.assertEqual(args.audiosr_lowpass_hz, 12000.0)
+        self.assertEqual(args.audiosr_calibration, "bundled")
         with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
             tune_voices.main(["--audiosr-steps", "0"])
         with self.assertRaisesRegex(ValueError, "--audiosr-device"):
@@ -432,6 +433,12 @@ class ConfigAndMappingTests(unittest.TestCase):
             with self.subTest(lowpass_hz=bad_lowpass):
                 with self.assertRaisesRegex(ValueError, "lowpass_hz"):
                     tune_voices.AudioSRUpscaler(lowpass_hz=bad_lowpass)  # type: ignore[arg-type]
+        for bad_calibration in ("", "  "):
+            with self.subTest(calibration=bad_calibration):
+                with self.assertRaisesRegex(ValueError, "calibration"):
+                    tune_voices.AudioSRUpscaler(calibration=bad_calibration)
+        with self.assertRaisesRegex(FileNotFoundError, "calibration file not found"):
+            tune_voices.AudioSRUpscaler(calibration="/nonexistent/calibration.pt")
         self.assertTrue(tune_voices._requires_low_vram_serialization("cuda", "cpu"))
         self.assertTrue(tune_voices._requires_low_vram_serialization("cpu", "cuda:1"))
         self.assertFalse(tune_voices._requires_low_vram_serialization("cpu", "cpu"))
@@ -498,6 +505,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             sampler="dpmpp2m",
             guidance_scale=2.5,
             seed=7,
+            calibration="off",
         )
         with patch.object(
             tune_voices,
@@ -533,7 +541,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             captured["input"] = waveforms[0].copy()
             return [waveforms[0]]
 
-        upscaler = tune_voices.AudioSRUpscaler()
+        upscaler = tune_voices.AudioSRUpscaler(calibration="off")
 
         class _FakeModel:
             def cpu(self) -> _FakeModel:
@@ -566,6 +574,126 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertGreater(filtered_low, original_low * 0.9)
         self.assertLess(filtered_high, original_high * 0.01)
 
+    def test_audiosr_upscaler_applies_calibration_to_lowpassed_source(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        sr = 48000
+        t = np.arange(sr // 10) / sr
+        waveform = (np.sin(2 * np.pi * 1000 * t) + np.sin(2 * np.pi * 16000 * t)).astype(np.float32)
+        captured: dict[str, Any] = {}
+
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                return self
+
+        def fake_super_resolution_batch(
+            model: Any, waveforms: list[Any], **kwargs: Any
+        ) -> list[Any]:
+            captured["input"] = waveforms[0].copy()
+            return [np.full_like(waveforms[0], 0.4)]
+
+        fake_calibration_module = SimpleNamespace(
+            apply_calibration=lambda restored, source, model: restored * 0.5
+        )
+        calibration_model = object()
+        with (
+            patch.object(
+                tune_voices,
+                "_load_audiosr_components",
+                return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
+            ),
+            patch.object(
+                tune_voices,
+                "_load_audiosr_calibration",
+                return_value=(fake_calibration_module, calibration_model),
+            ) as load_calibration,
+        ):
+            restored, rate = tune_voices.AudioSRUpscaler(calibration="bundled").upscale(
+                waveform, sr
+            )
+
+        load_calibration.assert_called_once_with("bundled")
+        self.assertEqual(rate, 48000)
+        np.testing.assert_allclose(restored, np.full_like(waveform, 0.2), atol=1e-6)
+        # The source handed to calibration is the low-passed waveform AudioSR saw.
+        self.assertLess(
+            float(np.max(np.abs(captured["input"] - waveform))),
+            float(np.max(np.abs(waveform))),
+        )
+        with self.assertRaisesRegex(RuntimeError, "Calibration source shape"):
+            tune_voices._apply_audiosr_calibration(
+                fake_calibration_module,
+                calibration_model,
+                np.zeros(10, dtype=np.float32),
+                np.zeros(5, dtype=np.float32),
+            )
+
+    def test_audiosr_upscaler_calibration_fails_loudly_on_bad_output(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        class _FakeModel:
+            def cpu(self) -> _FakeModel:
+                return self
+
+            def to(self, device: Any) -> _FakeModel:
+                return self
+
+        def fake_super_resolution_batch(
+            model: Any, waveforms: list[Any], **kwargs: Any
+        ) -> list[Any]:
+            return [np.full_like(waveforms[0], 0.4)]
+
+        bad_modules = (
+            SimpleNamespace(apply_calibration=lambda r, s, m: r[:-1]),  # shape error
+            SimpleNamespace(
+                apply_calibration=lambda r, s, m: r * float("nan"),
+            ),  # non-finite
+        )
+        for module in bad_modules:
+            with (
+                patch.object(
+                    tune_voices,
+                    "_load_audiosr_components",
+                    return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
+                ),
+                patch.object(
+                    tune_voices, "_load_audiosr_calibration", return_value=(module, object())
+                ),
+                self.assertRaisesRegex(RuntimeError, "calibration"),
+            ):
+                tune_voices.AudioSRUpscaler(calibration="bundled").upscale(
+                    np.full(480, 0.1, dtype=np.float32), 48000
+                )
+
+    def test_audiosr_bundled_calibration_tempering_overshoot(self) -> None:
+        import numpy as np
+
+        from speech_dispatcher import tune_voices
+
+        sr = 48000
+        t = np.arange(sr) / sr
+        source = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+        restored = (source + 0.2 * np.sin(2 * np.pi * 14000 * t)).astype(np.float32)
+        module, model = tune_voices._load_audiosr_calibration("bundled")
+        calibrated = tune_voices._apply_audiosr_calibration(module, model, restored, source)
+        freqs = np.fft.rfftfreq(sr, d=1 / sr)
+        before = np.abs(np.fft.rfft(restored))
+        after = np.abs(np.fft.rfft(calibrated))
+        high = (freqs >= 12000) & (freqs < 16000)
+        low = (freqs >= 900) & (freqs < 1100)
+        self.assertTrue(np.all(np.isfinite(calibrated)))
+        self.assertLess(float(np.sum(after[high] ** 2)), 0.5 * float(np.sum(before[high] ** 2)))
+        ratio = float(np.sum(after[low] ** 2)) / float(np.sum(before[low] ** 2))
+        self.assertGreater(ratio, 0.8)
+        self.assertLess(ratio, 1.2)
+
     def test_audiosr_upscaler_resamples_non_48k_input(self) -> None:
         import numpy as np
 
@@ -579,7 +707,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             captured["length"] = len(waveforms[0])
             return [waveforms[0]]
 
-        upscaler = tune_voices.AudioSRUpscaler()
+        upscaler = tune_voices.AudioSRUpscaler(calibration="off")
 
         class _FakeModel:
             def cpu(self) -> _FakeModel:
@@ -603,7 +731,7 @@ class ConfigAndMappingTests(unittest.TestCase):
 
         from speech_dispatcher import tune_voices
 
-        upscaler = tune_voices.AudioSRUpscaler()
+        upscaler = tune_voices.AudioSRUpscaler(calibration="off")
         with self.assertRaisesRegex(ValueError, "positive integer"):
             upscaler.upscale(np.zeros(4, dtype=np.float32), 0)
         with self.assertRaisesRegex(ValueError, "mono"):
@@ -636,7 +764,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             return load
 
         for results, pattern in bad_results:
-            upscaler = tune_voices.AudioSRUpscaler()
+            upscaler = tune_voices.AudioSRUpscaler(calibration="off")
             with (
                 patch.object(
                     tune_voices, "_load_audiosr_components", side_effect=make_loader(results)
@@ -653,7 +781,9 @@ class ConfigAndMappingTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(RuntimeError, "non-movable model"),
         ):
-            tune_voices.AudioSRUpscaler().upscale(np.zeros(2, dtype=np.float32), 48000)
+            tune_voices.AudioSRUpscaler(calibration="off").upscale(
+                np.zeros(2, dtype=np.float32), 48000
+            )
 
     def test_audiosr_upscaler_parks_and_wakes_gpu_weights(self) -> None:
         import numpy as np
@@ -677,7 +807,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             events.append(("batch",))
             return waveforms
 
-        upscaler = tune_voices.AudioSRUpscaler(device="cuda:0")
+        upscaler = tune_voices.AudioSRUpscaler(device="cuda:0", calibration="off")
         with (
             patch.object(
                 tune_voices,
