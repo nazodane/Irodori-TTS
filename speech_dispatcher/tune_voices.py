@@ -1292,6 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
             best_i, best_sc, best_m = -1, -1e9, {}
             best_wav = None
             best_rate = 0
+            rejected_muffled = 0
             for i, audio in enumerate(res.audios):
                 wav_np = audio.detach().cpu().float().squeeze(0).numpy()
                 wav_np, wav_rate, metrics, sc = evaluate_audio(
@@ -1310,11 +1311,30 @@ def main(argv: list[str] | None = None) -> int:
                 if candidate_aadd.get("available") and len(candidate_aadd.get("detected", {})):
                     continue
 
+                # Muffled or hollow candidates are rejected outright rather than
+                # merely penalized, so a high pitch/spectrum score cannot select
+                # an artifact that sounds like a cheap microphone.
+                if muffle_penalty(metrics) > 0.0:
+                    rejected_muffled += 1
+                    print(
+                        f"[{name:14s}] #{i} rejected (muffled): "
+                        f"clarity={metrics['presence_db']:+.1f}dB "
+                        f"hfp={metrics['hf_presence_db']:+.1f}dB "
+                        f"muf={muffle_penalty(metrics):.1f}",
+                        flush=True,
+                    )
+                    continue
+
                 if sc > best_sc:
                     best_i, best_sc, best_m = i, sc, metrics
                     best_wav = wav_np
                     best_rate = wav_rate
             if best_wav is None:
+                if rejected_muffled:
+                    raise RuntimeError(
+                        f"All candidates for {name!r} were rejected as muffled "
+                        f"({rejected_muffled} of {len(res.audios)})"
+                    )
                 raise RuntimeError(f"No candidate audio was produced for {name!r}")
 
             rms = float(np.sqrt(np.mean(best_wav**2) + 1e-12))

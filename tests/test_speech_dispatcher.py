@@ -1037,6 +1037,154 @@ class ConfigAndMappingTests(unittest.TestCase):
             self.assertEqual(summary["default"]["picked_seed"], 12000)
             self.assertEqual(summary["default"]["verify_metrics"]["dur"], 1.0)
 
+    def test_tune_voices_rejects_muffled_candidates_regardless_of_score(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        from speech_dispatcher import tune_voices
+
+        class _FakeUpscaler:
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+            def park_weights(self) -> None:
+                pass
+
+            def upscale(self, wav: Any, sample_rate: int) -> tuple[Any, int]:
+                return np.asarray(wav, dtype=np.float32), 48000
+
+        class _FakeRuntime:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def synthesize(self, req: Any, log_fn: Any = None) -> Any:
+                self.calls += 1
+                if self.calls == 1:
+                    audios = [
+                        torch.full((1, 32), 0.1, dtype=torch.float32),
+                        torch.full((1, 32), 0.9, dtype=torch.float32),
+                    ]
+                    return SimpleNamespace(audios=audios, sample_rate=24000)
+                audio = torch.full((1, 32), 0.3, dtype=torch.float32)
+                return SimpleNamespace(audio=audio, sample_rate=24000)
+
+        runtime = _FakeRuntime()
+
+        class _FakeInferenceRuntime:
+            @classmethod
+            def from_key(cls, key: Any) -> _FakeRuntime:
+                return runtime
+
+        good_metrics = {
+            "dur": 5.0,
+            "yin_f0": 200.0,
+            "cep_f0": 200.0,
+            "iqr_st": 3.0,
+            "periodic": 60.0,
+            "cent": 2000.0,
+            "e_low": 20.0,
+            "e_pres": 20.0,
+            "e_hf": 10.0,
+            "e_air": 1.0,
+            "rms_db": -20.0,
+            "click_rate": 0.0,
+            "spectral_flatness": 0.001,
+            "hf_concentration": 0.65,
+            "hf_stability": 0.76,
+            "presence_db": -8.0,
+            "hf_presence_db": -8.0,
+        }
+        muffled_metrics = {**good_metrics, "presence_db": -30.0, "hf_presence_db": -30.0}
+
+        def fake_measure(wav: Any, sr: int) -> dict[str, float]:
+            return muffled_metrics if float(wav[0]) > 0.5 else good_metrics
+
+        def fake_score(spec: Any, metrics: dict[str, Any]) -> float:
+            # Give the muffled candidate a far higher acoustic score to prove
+            # rejection does not depend on score ranking.
+            return 100.0 if metrics["presence_db"] < -20.0 else 1.0
+
+        cfg = ServerConfig.from_dict({"voices": {"default": {}}})
+        fake_runtime_module = SimpleNamespace(
+            InferenceRuntime=_FakeInferenceRuntime,
+            RuntimeKey=lambda **kwargs: kwargs,
+            SamplingRequest=lambda **kwargs: SimpleNamespace(**kwargs),
+            default_runtime_device=lambda: "cuda",
+            download_hf_checkpoint=lambda repo: "/tmp/fake-checkpoint.pt",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "out"
+            with (
+                patch.dict(sys.modules, {"irodori_tts.inference_runtime": fake_runtime_module}),
+                patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
+                patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
+                patch.object(tune_voices, "AudioSRUpscaler", _FakeUpscaler),
+                patch.object(tune_voices, "measure_audio", side_effect=fake_measure),
+                patch.object(tune_voices, "score_candidate", side_effect=fake_score),
+                patch.object(
+                    tune_voices,
+                    "diagnose_audio_aadd",
+                    return_value={"available": False},
+                ),
+            ):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = tune_voices.main(
+                        [
+                            "--voices",
+                            "default",
+                            "--candidates",
+                            "2",
+                            "--output-dir",
+                            str(output_dir),
+                            "--no-grid",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            summary = json.loads((output_dir / "summary.json").read_text(encoding="utf-8"))
+            # The second (muffled) candidate had the higher score but was rejected.
+            self.assertEqual(summary["default"]["picked_seed"], 12000)
+            self.assertIn("rejected (muffled)", out.getvalue())
+            data, sr = sf.read(output_dir / "refs" / "default.wav", dtype="float32")
+            self.assertEqual(sr, 48000)
+            self.assertTrue(np.all(np.isfinite(data)))
+            self.assertGreater(float(np.max(np.abs(data))), 0.0)
+
+            # If every candidate is muffled, fail loudly instead of picking one.
+            runtime.calls = 0
+
+            class _AllMuffledUpscaler(_FakeUpscaler):
+                def upscale(self, wav: Any, sample_rate: int) -> tuple[Any, int]:
+                    return np.asarray(wav, dtype=np.float32) * 0.0 + 0.9, 48000
+
+            with (
+                patch.dict(sys.modules, {"irodori_tts.inference_runtime": fake_runtime_module}),
+                patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
+                patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
+                patch.object(tune_voices, "AudioSRUpscaler", _AllMuffledUpscaler),
+                patch.object(tune_voices, "measure_audio", side_effect=fake_measure),
+                patch.object(tune_voices, "score_candidate", side_effect=fake_score),
+                patch.object(
+                    tune_voices,
+                    "diagnose_audio_aadd",
+                    return_value={"available": False},
+                ),
+            ):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    self.assertRaisesRegex(RuntimeError, "rejected as muffled"),
+                ):
+                    tune_voices.main(
+                        [
+                            "--voices",
+                            "default",
+                            "--candidates",
+                            "2",
+                            "--output-dir",
+                            str(Path(tmp) / "out2"),
+                            "--no-grid",
+                        ]
+                    )
+
     def test_server_cli_overrides_and_check_config(self) -> None:
         from speech_dispatcher import server as spd_server
 
