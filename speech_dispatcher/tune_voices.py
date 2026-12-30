@@ -369,11 +369,24 @@ def artifact_penalty(metrics: dict[str, float]) -> float:
     return round(penalty, 2)
 
 
+def muffle_penalty(metrics: dict[str, float]) -> float:
+    """Penalize a dull or boxy cheap-microphone sound (higher is worse).
+
+    ``presence_db`` compares the 2.5-8 kHz clarity band with the 100-600 Hz
+    low-mid band in active frames. Normal speech sits around -20 dB or above;
+    a steep high-frequency rolloff or boomy low-mid response pushes it lower.
+    """
+    presence_db = float(metrics["presence_db"])
+    if presence_db >= -20.0:
+        return 0.0
+    return round(min((-20.0 - presence_db) * 2.0, 24.0), 2)
+
+
 def score_candidate(spec: PresetSpec, metrics: dict[str, float]) -> float:
     """Score measured acoustic metrics against ``spec`` (higher is better)."""
     import math
 
-    score = -artifact_penalty(metrics)
+    score = -artifact_penalty(metrics) - muffle_penalty(metrics)
     if metrics["dur"] < 2.8 or metrics["dur"] > 9.5:
         score -= 4.0
 
@@ -552,6 +565,18 @@ def measure_audio(wav: Any, sr: int) -> dict[str, float]:
         hf_concentration = 0.0
         hf_stability = 0.0
 
+    # Cheap-microphone muffling comes from a strong high-frequency rolloff
+    # and/or excessive low-mid energy. Compare the clarity band with the
+    # low-mid band in active frames so pitch and loudness do not dominate.
+    lowmid_mask = (fr >= 100.0) & (fr < 600.0)
+    presence_mask = (fr >= 2500.0) & (fr < min(8000.0, sr / 2.0))
+    if np.any(lowmid_mask) and np.any(presence_mask):
+        lowmid_energy = np.sum(stft_pow[lowmid_mask][:, active_stft], axis=0) + 1e-12
+        presence_energy = np.sum(stft_pow[presence_mask][:, active_stft], axis=0) + 1e-12
+        presence_db = float(np.median(10.0 * np.log10(presence_energy / lowmid_energy)))
+    else:
+        presence_db = 0.0
+
     return {
         "dur": round(dur, 2),
         "yin_f0": round(yin_f0, 1),
@@ -570,6 +595,7 @@ def measure_audio(wav: Any, sr: int) -> dict[str, float]:
         "spectral_flatness": round(spectral_flatness, 4),
         "hf_concentration": round(hf_concentration, 3),
         "hf_stability": round(hf_stability, 3),
+        "presence_db": round(presence_db, 1),
     }
 
 
@@ -941,7 +967,7 @@ def save_spectrogram_grid(items: list[tuple[str, Path, dict[str, float]]], out_p
             f"{name} | F0={m['yin_f0']:.0f}/{m['cep_f0']:.0f}Hz iqr={m['iqr_st']:.1f}st "
             f"| p={m['periodic']:.0f}% | c={m['cent']:.0f}Hz "
             f"| low={m['e_low']:.0f}% pres={m['e_pres']:.0f}% hf={m['e_hf']:.0f}% "
-            f"| art={artifact_penalty(m):.1f} | {m['dur']:.2f}s",
+            f"| art={artifact_penalty(m):.1f} muf={muffle_penalty(m):.1f} | {m['dur']:.2f}s",
             fontsize=8.5,
         )
     for idx in range(len(items), rows * cols):
@@ -959,7 +985,8 @@ def _format_metrics(m: dict[str, float]) -> str:
         f"low={m['e_low']:4.1f}% pres={m['e_pres']:4.1f}% hf={m['e_hf']:4.1f}% "
         f"rms={m['rms_db']:+5.1f}dB dur={m['dur']:.2f}s "
         f"click={m['click_rate']:.2f}/s sf={m['spectral_flatness']:.3f} "
-        f"art={artifact_penalty(m):.1f}"
+        f"art={artifact_penalty(m):.1f} clarity={m['presence_db']:+.1f}dB "
+        f"muf={muffle_penalty(m):.1f}"
     )
 
 

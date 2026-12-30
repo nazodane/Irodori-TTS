@@ -222,6 +222,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             "spectral_flatness": 0.02,
             "hf_concentration": 0.55,
             "hf_stability": 0.78,
+            "presence_db": -10.0,
         }
         bad_boomy = {
             **good_whisper,
@@ -255,6 +256,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             "spectral_flatness": 0.001,
             "hf_concentration": 0.65,
             "hf_stability": 0.76,
+            "presence_db": -8.0,
         }
         high_male = {**good_male, "yin_f0": 185.0, "cep_f0": 185.0}
         self.assertGreater(
@@ -262,6 +264,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             tune_voices.score_candidate(male_spec, high_male),
         )
         self.assertEqual(tune_voices.artifact_penalty(good_male), 0.0)
+        self.assertEqual(tune_voices.muffle_penalty(good_male), 0.0)
         for artifact in (
             {"click_rate": 0.5},
             {"spectral_flatness": 0.12},
@@ -274,6 +277,12 @@ class ConfigAndMappingTests(unittest.TestCase):
                 tune_voices.score_candidate(male_spec, bad),
                 tune_voices.score_candidate(male_spec, good_male),
             )
+        muffled = {**good_male, "presence_db": -30.0}
+        self.assertGreater(tune_voices.muffle_penalty(muffled), 0.0)
+        self.assertLess(
+            tune_voices.score_candidate(male_spec, muffled),
+            tune_voices.score_candidate(male_spec, good_male),
+        )
 
     def test_tune_voices_measure_audio_detects_clicks_and_metallic_artifacts(self) -> None:
         import numpy as np
@@ -293,6 +302,16 @@ class ConfigAndMappingTests(unittest.TestCase):
         clean_metrics = tune_voices.measure_audio(clean, sr)
         self.assertEqual(clean_metrics["click_rate"], 0.0)
         self.assertEqual(tune_voices.artifact_penalty(clean_metrics), 0.0)
+        self.assertEqual(tune_voices.muffle_penalty(clean_metrics), 0.0)
+
+        from scipy import signal
+
+        dull = signal.sosfiltfilt(
+            signal.butter(4, 2000.0, btype="low", fs=sr, output="sos"), clean
+        ).astype(np.float32)
+        dull_metrics = tune_voices.measure_audio(dull, sr)
+        self.assertLess(dull_metrics["presence_db"], clean_metrics["presence_db"] - 6.0)
+        self.assertGreater(tune_voices.muffle_penalty(dull_metrics), 0.0)
 
         clicky = clean.copy()
         clicky[sr] += 0.2
@@ -934,6 +953,7 @@ class ConfigAndMappingTests(unittest.TestCase):
                 "spectral_flatness": 0.001,
                 "hf_concentration": 0.65,
                 "hf_stability": 0.76,
+                "presence_db": -8.0,
             }
 
         def fake_score(spec: Any, metrics: dict[str, Any]) -> float:
