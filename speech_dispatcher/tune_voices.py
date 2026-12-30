@@ -60,9 +60,12 @@ DEFAULT_AUDIOSR_SEED = 42
 # low-pass there matches AudioSR's low-pass training condition and removes
 # unfamiliar high-frequency cutoff holes before AudioSR estimates its cutoff.
 DEFAULT_AUDIOSR_LOWPASS_HZ = 12000.0
-# AudioSR's generated band overshoots by 10-28 dB (harsh high end and hiss in
-# pauses). The checkout ships a learned envelope calibration that tempers it.
-DEFAULT_AUDIOSR_CALIBRATION = "bundled"
+# AudioSR's generated band can overshoot by 10-28 dB (harsh high end and hiss
+# in pauses), and the checkout ships a learned envelope calibration that
+# tempers it. Keep it opt-in because calibration also changes the voice's
+# character; the uncalibrated output is the default.
+DEFAULT_AUDIOSR_CALIBRATION = "off"
+AUDIOSR_CALIBRATION_BUNDLED = "bundled"
 AUDIOSR_CALIBRATION_OFF = "off"
 
 
@@ -668,7 +671,7 @@ def _load_audiosr_calibration(calibration: str) -> tuple[Any, Any]:
 
     path = (
         calibration_module.bundled_calibration_path()
-        if calibration == DEFAULT_AUDIOSR_CALIBRATION
+        if calibration == AUDIOSR_CALIBRATION_BUNDLED
         else calibration
     )
     if not Path(path).is_file():
@@ -823,7 +826,7 @@ class AudioSRUpscaler:
         if not isinstance(calibration, str) or not calibration.strip():
             raise ValueError(f"calibration must be a non-empty string, got {calibration!r}")
         calibration = calibration.strip()
-        if calibration not in (DEFAULT_AUDIOSR_CALIBRATION, AUDIOSR_CALIBRATION_OFF):
+        if calibration not in (AUDIOSR_CALIBRATION_BUNDLED, AUDIOSR_CALIBRATION_OFF):
             calibration_path = Path(calibration).expanduser()
             if not calibration_path.is_file():
                 raise FileNotFoundError(f"AudioSR calibration file not found: {calibration}")
@@ -1109,7 +1112,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--audiosr-calibration",
         default=DEFAULT_AUDIOSR_CALIBRATION,
         help=(
-            "AudioSR output calibration: 'bundled' (default), 'off', or a path "
+            "AudioSR output calibration: 'off' (default), 'bundled', or a path "
             "to a trained calibration file."
         ),
     )

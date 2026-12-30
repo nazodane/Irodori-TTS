@@ -435,7 +435,7 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertEqual(args.audiosr_guidance_scale, 3.5)
         self.assertEqual(args.audiosr_seed, 42)
         self.assertEqual(args.audiosr_lowpass_hz, 12000.0)
-        self.assertEqual(args.audiosr_calibration, "bundled")
+        self.assertEqual(args.audiosr_calibration, "off")
         with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
             tune_voices.main(["--audiosr-steps", "0"])
         with self.assertRaisesRegex(ValueError, "--audiosr-device"):
