@@ -223,6 +223,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             "hf_concentration": 0.55,
             "hf_stability": 0.78,
             "presence_db": -10.0,
+            "hf_presence_db": -8.0,
         }
         bad_boomy = {
             **good_whisper,
@@ -257,6 +258,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             "hf_concentration": 0.65,
             "hf_stability": 0.76,
             "presence_db": -8.0,
+            "hf_presence_db": -8.0,
         }
         high_male = {**good_male, "yin_f0": 185.0, "cep_f0": 185.0}
         self.assertGreater(
@@ -281,6 +283,12 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertGreater(tune_voices.muffle_penalty(muffled), 0.0)
         self.assertLess(
             tune_voices.score_candidate(male_spec, muffled),
+            tune_voices.score_candidate(male_spec, good_male),
+        )
+        hollow = {**good_male, "hf_presence_db": -24.0}
+        self.assertGreater(tune_voices.muffle_penalty(hollow), 0.0)
+        self.assertLess(
+            tune_voices.score_candidate(male_spec, hollow),
             tune_voices.score_candidate(male_spec, good_male),
         )
 
@@ -311,6 +319,7 @@ class ConfigAndMappingTests(unittest.TestCase):
         ).astype(np.float32)
         dull_metrics = tune_voices.measure_audio(dull, sr)
         self.assertLess(dull_metrics["presence_db"], clean_metrics["presence_db"] - 6.0)
+        self.assertLess(dull_metrics["hf_presence_db"], clean_metrics["hf_presence_db"] - 6.0)
         self.assertGreater(tune_voices.muffle_penalty(dull_metrics), 0.0)
 
         clicky = clean.copy()
@@ -954,6 +963,7 @@ class ConfigAndMappingTests(unittest.TestCase):
                 "hf_concentration": 0.65,
                 "hf_stability": 0.76,
                 "presence_db": -8.0,
+                "hf_presence_db": -8.0,
             }
 
         def fake_score(spec: Any, metrics: dict[str, Any]) -> float:
