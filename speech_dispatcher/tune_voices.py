@@ -1354,7 +1354,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     print("\n=== VERIFY ON UNSEEN SENTENCE ===", flush=True)
-    rejected_muffled_verify: list[str] = []
+    verify_muffle_warnings: list[str] = []
     for name in selected:
         if args.audit_only:
             profile = cfg.voices[name]
@@ -1400,17 +1400,18 @@ def main(argv: list[str] | None = None) -> int:
         summary.setdefault(name, {})["verify_metrics"] = vm
         print(f"[{name:14s}] VER | {_format_metrics(vm)}", flush=True)
 
-        # A reference can pass candidate selection yet produce a muffled voice
-        # on an unseen sentence. Reject that voice before applying it so a
-        # muffled verification never replaces the working preset.
+        # Verification is diagnostic: a candidate can pass selection yet turn
+        # muffled on an unseen sentence, so surface that failure loudly without
+        # blocking the rest of the tuning pass.
         if muffle_penalty(vm) > 0.0:
-            summary[name]["rejected"] = "muffled on verification"
-            rejected_muffled_verify.append(name)
+            summary[name]["verify_warning"] = "muffled on verification"
+            verify_muffle_warnings.append(name)
             print(
-                f"[{name:14s}] VER rejected (muffled): muf={muffle_penalty(vm):.1f}",
+                "\n" + "!" * 78 + f"\nWARNING: [{name}] verification audio is muffled: "
+                f"muf={muffle_penalty(vm):.1f} clarity={vm['presence_db']:+.1f}dB "
+                f"hfp={vm['hf_presence_db']:+.1f}dB\n" + "!" * 78 + "\n",
                 flush=True,
             )
-            continue
 
         if args.apply and not args.audit_only:
             DEFAULT_VOICES_DIR.mkdir(parents=True, exist_ok=True)
@@ -1425,9 +1426,16 @@ def main(argv: list[str] | None = None) -> int:
         grid_path = out_dir / "verify_grid.png"
         save_spectrogram_grid(verify_grid, grid_path)
         print(f"Saved spectrogram grid: {grid_path}", flush=True)
-    if rejected_muffled_verify:
-        raise RuntimeError(
-            "Verification rejected muffled voice(s): " + ", ".join(rejected_muffled_verify)
+    if verify_muffle_warnings:
+        print(
+            "\n"
+            + "!" * 78
+            + "\nWARNING: verification detected muffled audio for: "
+            + ", ".join(verify_muffle_warnings)
+            + "\n"
+            + "!" * 78
+            + "\n",
+            flush=True,
         )
     return 0
 

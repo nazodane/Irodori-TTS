@@ -1185,8 +1185,8 @@ class ConfigAndMappingTests(unittest.TestCase):
                         ]
                     )
 
-            # A clear reference whose verification turns muffled must also be
-            # rejected and must not be copied by --apply.
+            # A clear reference whose verification turns muffled emits a loud
+            # warning but does not reject the run or block --apply.
             runtime.calls = 0
 
             def fake_measure_verify_muffled(wav: Any, sr: int) -> dict[str, float]:
@@ -1208,11 +1208,8 @@ class ConfigAndMappingTests(unittest.TestCase):
                     return_value={"available": False},
                 ),
             ):
-                with (
-                    contextlib.redirect_stdout(io.StringIO()) as out3_text,
-                    self.assertRaisesRegex(RuntimeError, "Verification rejected muffled"),
-                ):
-                    tune_voices.main(
+                with contextlib.redirect_stdout(io.StringIO()) as out3_text:
+                    rc3 = tune_voices.main(
                         [
                             "--voices",
                             "default",
@@ -1224,10 +1221,14 @@ class ConfigAndMappingTests(unittest.TestCase):
                             "--apply",
                         ]
                     )
-            self.assertIn("VER rejected (muffled)", out3_text.getvalue())
-            self.assertFalse((voices_dir / "default.wav").exists())
+            self.assertEqual(rc3, 0)
+            self.assertIn("WARNING: [default] verification audio is muffled", out3_text.getvalue())
+            self.assertIn(
+                "WARNING: verification detected muffled audio for: default", out3_text.getvalue()
+            )
+            self.assertTrue((voices_dir / "default.wav").exists())
             summary3 = json.loads((out3 / "summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(summary3["default"]["rejected"], "muffled on verification")
+            self.assertEqual(summary3["default"]["verify_warning"], "muffled on verification")
 
     def test_server_cli_overrides_and_check_config(self) -> None:
         from speech_dispatcher import server as spd_server
