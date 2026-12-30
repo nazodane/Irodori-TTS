@@ -1051,7 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=REPO_ROOT / "outputs" / "voice_tune",
     )
     parser.add_argument("--voices", nargs="*", default=None, help="Subset of preset names.")
-    parser.add_argument("--candidates", type=int, default=20, help="Candidates per preset.")
+    parser.add_argument("--candidates", type=int, default=30, help="Candidates per preset.")
     parser.add_argument("--base-seed", type=int, default=12000)
     parser.add_argument("--verify-seed", type=int, default=777)
     parser.add_argument("--verify-text", default=DEFAULT_VERIFY_TEXT)
