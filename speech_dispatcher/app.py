@@ -526,32 +526,140 @@ def default_voice_evaluation_output_path(voice_name: str, mode: str) -> Path:
 
 
 def format_voice_evaluation_result(result: Any) -> str:
-    """Render one voice evaluation result for the Japanese configuration panel."""
-    from speech_dispatcher.voice_evaluation import format_metrics
+    """Render an evaluation result with explicit Japanese labels, units, and meanings."""
+    labels = {
+        "reference": "参照音源（ref_wav をそのまま評価）",
+        "styled": "style captionなど適用後（現在の設定で合成した音声を評価）",
+    }
+    label = labels.get(result.mode, str(result.mode))
+    metrics = result.metrics
 
-    labels = {"reference": "参照音源", "styled": "style captionなど適用後"}
-    label = labels.get(result.mode, result.mode)
-    lines = [f"{label}: {format_metrics(result.metrics)}"]
+    def metric(key: str, template: str) -> str:
+        if key not in metrics:
+            return "計測不能"
+        try:
+            return template.format(metrics[key])
+        except (KeyError, TypeError, ValueError):
+            return "計測不能"
+
+    lines = [
+        f"音源評価結果: {label}",
+        "評価方法: 音声を48 kHzへ変換し、AudioSRで高域を復元した後に下記を計測しました。"
+        "AADDによる音声劣化検出はAudioSR適用の前後で実施しています。",
+        "",
+        "■ 音響指標（数値と単位、括弧内は内部キー名）",
+        f"- 音声の長さ（dur）: {metric('dur', '{:.2f}')} 秒",
+        f"- 声の高さ・YIN法の中央値（yin_f0）: {metric('yin_f0', '{:.1f}')} Hz"
+        "（1秒あたりの声帯振動回数。低いほど低い声）",
+        f"- 声の高さ・ケプストラム法の中央値（cep_f0）: {metric('cep_f0', '{:.1f}')} Hz"
+        "（別方式による声の高さの推定値）",
+        f"- 声の抑揚の幅（iqr_st）: {metric('iqr_st', '{:.2f}')} 半音"
+        "（声の高さの変動幅の中央50%。12半音=1オクターブ、大きいほど抑揚が豊か）",
+        f"- 有声率（periodic）: {metric('periodic', '{:.1f}')} %"
+        "（声帯が規則的に振動して声らしく聞こえる時間の割合）",
+        f"- 声の明るさ・スペクトル重心の中央値（cent）: {metric('cent', '{:.0f}')} Hz"
+        "（高いほど明るい声）",
+        f"- 高域の広がり・85%スペクトルロールオフの中央値（roll）: "
+        f"{metric('roll', '{:.0f}')} Hz（高いほど高域成分が多い）",
+        f"- 低音域（500 Hz未満）のエネルギー比率（e_low）: {metric('e_low', '{:.1f}')} %",
+        f"- 中音域（500〜1500 Hz）のエネルギー比率（e_mid）: {metric('e_mid', '{:.1f}')} %",
+        f"- 存在感のある帯域（1500〜3500 Hz）のエネルギー比率（e_pres）: "
+        f"{metric('e_pres', '{:.1f}')} %",
+        f"- 高音域（3500〜8000 Hz）のエネルギー比率（e_hf）: {metric('e_hf', '{:.1f}')} %",
+        f"- 空気感の帯域（8000 Hz以上）のエネルギー比率（e_air）: {metric('e_air', '{:.2f}')} %",
+        f"- 音量・有声区間のRMS中央値（rms_db）: {metric('rms_db', '{:.1f}')} dBFS"
+        "（0 dBFSが最大音量）",
+        f"- クリック・ポップ音の発生率（click_rate）: {metric('click_rate', '{:.2f}')} 回/秒"
+        "（0が最良。0より大きいとアーティファクト減点）",
+        f"- スペクトル平坦度（spectral_flatness）: {metric('spectral_flatness', '{:.4f}')}"
+        "（0に近いほど調和的な声、1に近いほどノイズ的。0.04超で減点）",
+        f"- 高域の集中度（hf_concentration）: {metric('hf_concentration', '{:.3f}')}"
+        "（2〜8 kHzのエネルギーが一部の周波数に集中している度合い。金属音の目安。0.88超で減点）",
+        f"- 高域の時間安定度（hf_stability）: {metric('hf_stability', '{:.3f}')}"
+        "（同じ高域成分がフレーム間で持続する度合い。金属音の目安。0.88超で減点）",
+        f"- 明瞭度（presence_db）: {metric('presence_db', '{:.1f}')} dB"
+        "（2.5〜8 kHzの明るい帯域と100〜600 Hzのこもった帯域のエネルギー比。"
+        "低いほどこもって聞こえる。-20 dB未満でこもり減点）",
+        f"- 高域の明瞭度（hf_presence_db）: {metric('hf_presence_db', '{:.1f}')} dB"
+        "（3.5〜8 kHzの細かい高域と1.5〜3.5 kHzの鼻音域のエネルギー比。"
+        "低いほど箱鳴り・鼻声っぽい。-16 dB未満でこもり減点）",
+        "",
+        "■ 判定",
+    ]
     if result.score is None:
-        lines.append("総合スコア: プリセット定義のない音源名のためなし")
+        lines.append(
+            "- 総合スコア: 算出なし（この音源名に対応するプリセットが定義されていないため）"
+        )
     else:
-        lines.append(f"総合スコア: {result.score:+.2f}")
-    lines.append(f"アーティファクト={result.artifact:.1f} こもり={result.muffle:.1f}")
+        lines.append(
+            f"- 総合スコア: {result.score:+.2f}"
+            "（高いほど良い。プリセットの音色・声の高さ・抑揚などの目標値との一致度から算出）"
+        )
+    lines.extend(
+        [
+            f"- アーティファクト減点: {result.artifact:.1f}"
+            "（0が最良。クリック音・ノイズ的なバズ・金属音への減点）",
+            f"- こもり減点: {result.muffle:.1f}"
+            "（0が最良。こもった・箱鳴り・鼻声っぽい音への減点。0を超えるとこもり判定）",
+        ]
+    )
+
+    issues: list[str] = []
+    if result.artifact > 0.0:
+        issues.append("アーティファクト減点あり")
+    if result.muffle > 0.0:
+        issues.append("こもり判定（こもり減点が0超）")
     for stage, report in (
-        ("AudioSR前", result.aadd_before),
-        ("AudioSR後", result.aadd_after),
+        ("AudioSR適用前", result.aadd_before),
+        ("AudioSR適用後", result.aadd_after),
     ):
         if not report.get("available"):
-            lines.append(f"AADD（{stage}）: 利用不可 ({report.get('error', '不明')})")
+            issues.append(f"AADD（{stage}）が利用不可で劣化検出は未実施")
+        elif report.get("detected"):
+            issues.append(f"AADD（{stage}）が劣化を検出")
+    if issues:
+        lines.append(f"- 総合判定: 注意（{' / '.join(issues)}）")
+    else:
+        lines.append(
+            "- 総合判定: 明示的な劣化は検出されませんでした"
+            "（自動判定のため、最終的な聞こえ方は保存された復元音声の試聴で確認してください）"
+        )
+
+    lines.extend(
+        [
+            "",
+            "■ AADD（音声の劣化を検出するAIモデル）による劣化検出",
+        ]
+    )
+    for stage, report in (
+        ("AudioSR適用前", result.aadd_before),
+        ("AudioSR適用後", result.aadd_after),
+    ):
+        if not report.get("available"):
+            detail = report.get("error", "不明なエラー")
+            lines.append(
+                f"- {stage}: 判定不能（AADDを利用できません: {detail}。この段階の劣化検出は未実施）"
+            )
         elif report.get("detected"):
             names = ", ".join(str(name) for name in report["detected"])
-            lines.append(f"AADD（{stage}）: 劣化を検出 ({names})")
+            lines.append(f"- {stage}: 劣化を検出（AADDの劣化クラス: {names}）")
         else:
-            lines.append(f"AADD（{stage}）: 劣化なし")
+            lines.append(f"- {stage}: 劣化なし（検出されたAADDの劣化クラス: なし）")
+
+    lines.append("")
+    lines.append("■ 保存した復元音声")
     if result.output_wav is not None:
-        lines.append(f"復元音声: {result.output_wav}")
-    for warning in result.warnings:
-        lines.append(f"警告: {warning}")
+        lines.append(f"- 試聴用WAV（AudioSR復元後）: {result.output_wav}")
+    else:
+        lines.append("- 試聴用WAV: 保存なし")
+
+    lines.append("")
+    lines.append("■ 警告")
+    if result.warnings:
+        for warning in result.warnings:
+            lines.append(f"- {warning}")
+    else:
+        lines.append("- なし")
     return "\n".join(lines)
 
 

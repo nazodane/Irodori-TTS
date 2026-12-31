@@ -1010,19 +1010,31 @@ def _evaluation_warnings(
     aadd_after: dict[str, Any],
 ) -> list[str]:
     warnings: list[str] = []
-    for stage, report in (("AudioSR前", aadd_before), ("AudioSR後", aadd_after)):
+    for stage, report in (("AudioSR適用前", aadd_before), ("AudioSR適用後", aadd_after)):
         if not report.get("available"):
             detail = report.get("error", "不明なエラー")
-            warnings.append(f"AADD診断（{stage}）を利用できません: {detail}")
+            warnings.append(
+                f"AADD（{stage}）を利用できません: {detail}（この段階の劣化検出は未実施）"
+            )
         elif aadd_has_degradation(report):
-            warnings.append(f"AADD（{stage}）が劣化を検出: {_aadd_detected_text(report)}")
+            warnings.append(
+                f"AADD（{stage}）が音声劣化を検出しました: "
+                f"{_aadd_detected_text(report)}（AADDの劣化クラス）"
+            )
     if muffle > 0.0:
         warnings.append(
-            f"こもった音の可能性があります (muf={muffle:.1f}, "
-            f"clarity={metrics['presence_db']:+.1f}dB, hfp={metrics['hf_presence_db']:+.1f}dB)"
+            f"こもり判定: こもり減点={muffle:.1f}（0が最良）、"
+            f"明瞭度={metrics['presence_db']:+.1f} dB（-20 dB未満で減点）、"
+            f"高域の明瞭度={metrics['hf_presence_db']:+.1f} dB（-16 dB未満で減点）"
         )
     if artifact > 0.0:
-        warnings.append(f"クリック/金属音などのアーティファクトがあります (art={artifact:.1f})")
+        warnings.append(
+            f"アーティファクト検出: アーティファクト減点={artifact:.1f}（0が最良）、"
+            f"クリック・ポップ音={metrics['click_rate']:.2f} 回/秒、"
+            f"スペクトル平坦度={metrics['spectral_flatness']:.4f}（0.04超で減点）、"
+            f"高域の集中度={metrics['hf_concentration']:.3f}（0.88超で減点）、"
+            f"高域の時間安定度={metrics['hf_stability']:.3f}（0.88超で減点）"
+        )
     return warnings
 
 

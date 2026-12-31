@@ -373,8 +373,8 @@ class ConfigAndMappingTests(unittest.TestCase):
         self.assertEqual(result.artifact, 0.0)
         self.assertEqual(result.muffle, 0.0)
         self.assertEqual(result.output_wav, output)
-        self.assertTrue(any("AADD（AudioSR前）" in item for item in result.warnings))
-        self.assertFalse(any("AADD（AudioSR後）" in item for item in result.warnings))
+        self.assertTrue(any("AADD（AudioSR適用前）" in item for item in result.warnings))
+        self.assertFalse(any("AADD（AudioSR適用後）" in item for item in result.warnings))
 
     def test_evaluate_styled_voice_synthesizes_and_checks_both_aadd_stages(self) -> None:
         import numpy as np
@@ -2940,12 +2940,17 @@ class ReaderAppHelperTests(unittest.TestCase):
             warnings=["注意"],
         )
         text = reader_app.format_voice_evaluation_result(result)
-        self.assertIn("style captionなど適用後:", text)
+        self.assertIn("style captionなど適用後（現在の設定で合成した音声を評価）", text)
+        self.assertIn("声の高さ・YIN法の中央値（yin_f0）: 100.0 Hz", text)
+        self.assertIn("明瞭度（presence_db）: -8.0 dB", text)
         self.assertIn("総合スコア: +5.20", text)
-        self.assertIn("AADD（AudioSR前）: 劣化なし", text)
-        self.assertIn("AADD（AudioSR後）: 利用不可 (missing)", text)
-        self.assertIn("復元音声: /tmp/out.wav", text)
-        self.assertIn("警告: 注意", text)
+        self.assertIn("アーティファクト減点: 0.0", text)
+        self.assertIn("こもり減点: 0.0", text)
+        self.assertIn("AADD（音声の劣化を検出するAIモデル）", text)
+        self.assertIn("AudioSR適用前: 劣化なし（検出されたAADDの劣化クラス: なし）", text)
+        self.assertIn("AudioSR適用後: 判定不能（AADDを利用できません: missing", text)
+        self.assertIn("試聴用WAV（AudioSR復元後）: /tmp/out.wav", text)
+        self.assertIn("- 注意", text)
         unscored = voice_evaluation.VoiceEvaluation(
             mode="reference",
             metrics=metrics,
@@ -2957,9 +2962,12 @@ class ReaderAppHelperTests(unittest.TestCase):
             aadd_after={"available": True, "detected": {}},
         )
         text = reader_app.format_voice_evaluation_result(unscored)
-        self.assertIn("参照音源:", text)
-        self.assertIn("総合スコア: プリセット定義のない音源名のためなし", text)
-        self.assertIn("AADD（AudioSR前）: 劣化を検出 (noise)", text)
+        self.assertIn("参照音源（ref_wav をそのまま評価）", text)
+        self.assertIn(
+            "総合スコア: 算出なし（この音源名に対応するプリセットが定義されていないため）", text
+        )
+        self.assertIn("AudioSR適用前: 劣化を検出（AADDの劣化クラス: noise）", text)
+        self.assertIn("総合判定: 注意（AADD（AudioSR適用前）が劣化を検出）", text)
 
     def test_reader_state_path_respects_environment(self) -> None:
         from speech_dispatcher import app as reader_app
