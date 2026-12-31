@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firefox Speech Dispatcher Timing Test</title>
+<style>
+body {
+  font-family: sans-serif;
+  max-width: 900px;
+  margin: 2em auto;
+  padding: 1em;
+}
+textarea {
+  width: 100%;
+  height: 220px;
+  box-sizing: border-box;
+}
+button, select, input {
+  margin: 5px;
+  padding: 8px;
+}
+pre {
+  background: #eee;
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 350px;
+  overflow: auto;
+}
+section {
+  margin-bottom: 24px;
+  border-bottom: 1px solid #ccc;
+  padding-bottom: 15px;
+}
+label {
+  display: inline-block;
+  margin: 5px;
+}
+</style>
+</head>
+<body>
+
+<h1>Speech Dispatcher Timing Test</h1>
+
+<section>
+<h2>1. テストファイル</h2>
+<input type="file" id="localFile"
+ accept=".txt,.xml,.ssml,text/plain,application/xml">
+<button id="loadLocal">読み込み</button>
+<div id="fileInfo">ファイル未選択</div>
+</section>
+
+<section>
+<h2>2. テスト文章</h2>
+<textarea id="text">これはテストの一文目です。
+これはテストの二文目です。
+これはテストの三文目です。
+これはテストの四文目です。
+これはテストの五文目です。</textarea>
+
+<p>
+1行を1つの発話として扱います。
+</p>
+</section>
+
+<section>
+<h2>3. 音声設定</h2>
+
+<label>音声
+<select id="voices"></select>
+</label>
+
+<button id="refreshVoices">音声更新</button>
+
+<br>
+
+<label>速度
+<input id="rate" type="number"
+ value="1" min="0.1" max="10" step="0.1">
+</label>
+
+<label>音高
+<input id="pitch" type="number"
+ value="1" min="0" max="2" step="0.1">
+</label>
+
+<label>音量
+<input id="volume" type="number"
+ value="1" min="0" max="1" step="0.1">
+</label>
+</section>
+
+<section>
+<h2>4. 発話制御</h2>
+
+<label>END後の待機時間(ms)
+<input id="delay" type="number"
+ value="200" min="0" max="5000" step="50">
+</label>
+
+<br>
+
+<label>発話間の追加cancel
+<input type="checkbox" id="cancelBetween">
+</label>
+
+<br>
+
+<button onclick="runTest('queue')">
+A：通常キュー
+</button>
+
+<button onclick="runTest('cancel')">
+B：毎回cancel
+</button>
+
+<button onclick="runTest('endcancel')">
+C：END後cancel
+</button>
+
+<button onclick="runTest('delay')">
+D：END後遅延
+</button>
+
+<br>
+
+<button onclick="stopTest()">停止</button>
+</section>
+
+<section>
+<h2>5. 状態</h2>
+<pre id="status">待機中</pre>
+</section>
+
+<section>
+<h2>6. ログ</h2>
+<button onclick="clearLog()">ログ消去</button>
+<button onclick="copyLog()">ログコピー</button>
+<pre id="log"></pre>
+</section>
+
+<script>
+const synth = window.speechSynthesis;
+const $ = id => document.getElementById(id);
+
+let running = false;
+let testId = 0;
+let lines = [];
+let currentIndex = 0;
+let mode = "";
+let startedAt = 0;
+
+function now() {
+  return performance.now().toFixed(1) + "ms";
+}
+
+function log(message) {
+  const entry = `[${now()}] ${message}`;
+  $("log").textContent += entry + "\n";
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function status(message) {
+  $("status").textContent = message;
+}
+
+function clearLog() {
+  $("log").textContent = "";
+}
+
+async function copyLog() {
+  await navigator.clipboard.writeText(
+    $("log").textContent
+  );
+}
+
+function loadVoices() {
+  const voices = synth.getVoices();
+  const select = $("voices");
+  select.innerHTML = "";
+
+  voices.forEach((voice, index) => {
+    select.add(new Option(
+      `${voice.name} (${voice.lang})`,
+      index
+    ));
+  });
+
+  log("VOICES: " + voices.length);
+}
+
+function createUtterance(text, id) {
+  const voices = synth.getVoices();
+  const voice = voices[Number($("voices").value)];
+
+  const u = new SpeechSynthesisUtterance(text);
+
+  u.voice = voice || null;
+  u.lang = voice?.lang || "ja-JP";
+  u.rate = Number($("rate").value);
+  u.pitch = Number($("pitch").value);
+  u.volume = Number($("volume").value);
+
+  u.onstart = () => {
+    log(`START #${id}`);
+  };
+
+  u.onend = () => {
+    log(`END #${id}`);
+  };
+
+  u.onerror = e => {
+    log(`ERROR #${id}: ${e.error}`);
+  };
+
+  u.onpause = () => log(`PAUSE #${id}`);
+  u.onresume = () => log(`RESUME #${id}`);
+
+  u.onboundary = e => {
+    log(`BOUNDARY #${id}: char=${e.charIndex}, name=${e.name}`);
+  };
+
+  return u;
+}
+
+function prepareLines() {
+  return $("text").value
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function runTest(selectedMode) {
+  stopTest();
+
+  const id = ++testId;
+  mode = selectedMode;
+  lines = prepareLines();
+  currentIndex = 0;
+  running = true;
+  startedAt = performance.now();
+
+  if (!lines.length) {
+    status("テスト文章がありません");
+    running = false;
+    return;
+  }
+
+  log("--------------------------------");
+  log(`TEST START mode=${mode}`);
+  log(`LINES=${lines.length}`);
+  log(`DELAY=${$("delay").value}`);
+  log(`CANCEL_BETWEEN=${$("cancelBetween").checked}`);
+  log("--------------------------------");
+
+  status(`実行中: ${mode}`);
+
+  if (mode === "queue") {
+    runQueue(id);
+  } else {
+    runSequential(id);
+  }
+}
+
+// A: すべてを通常キューに投入
+function runQueue(id) {
+  lines.forEach((line, index) => {
+    const utterance = createUtterance(
+      line, index + 1
+    );
+    synth.speak(utterance);
+  });
+
+  log("ALL QUEUED");
+}
+
+// B/C/D: 1文ずつ制御
+function runSequential(id) {
+  if (!running || id !== testId) return;
+
+  if (currentIndex >= lines.length) {
+    finishTest();
+    return;
+  }
+
+  const index = currentIndex;
+  const line = lines[index];
+
+  log(`SUBMIT #${index + 1}`);
+
+  if (mode === "cancel") {
+    log(`CANCEL BEFORE #${index + 1}`);
+    synth.cancel();
+  }
+
+  const utterance = createUtterance(
+    line, index + 1
+  );
+
+  utterance.onend = () => {
+    log(`END #${index + 1}`);
+
+    if (!running || id !== testId) return;
+
+    currentIndex++;
+
+    if (mode === "endcancel") {
+      log(`CANCEL AFTER END #${index + 1}`);
+      synth.cancel();
+    }
+
+    if (mode === "delay") {
+      const delay = Number($("delay").value);
+      log(`WAIT ${delay}ms`);
+      setTimeout(() => runSequential(id), delay);
+    } else {
+      runSequential(id);
+    }
+  };
+
+  utterance.onerror = e => {
+    log(`ERROR #${index + 1}: ${e.error}`);
+    if (running && id === testId) {
+      finishTest();
+    }
+  };
+
+  synth.speak(utterance);
+}
+
+// 停止
+function stopTest() {
+  running = false;
+  testId++;
+  synth.cancel();
+  log("TEST STOP / CANCEL");
+  status("停止");
+}
+
+function finishTest() {
+  running = false;
+  log(`TEST FINISHED elapsed=${(
+    performance.now() - startedAt
+  ).toFixed(1)}ms`);
+  status("テスト完了");
+}
+
+// ファイル読み込み
+async function loadLocalFile() {
+  const file = $("localFile").files[0];
+  if (!file) return;
+
+  try {
+    $("text").value = await file.text();
+    $("fileInfo").textContent =
+      `${file.name} (${file.size} bytes)`;
+    log(`FILE LOADED: ${file.name}`);
+  } catch (e) {
+    log("FILE ERROR: " + e.message);
+  }
+}
+
+$("loadLocal").onclick = loadLocalFile;
+$("localFile").onchange = loadLocalFile;
+$("refreshVoices").onclick = loadVoices;
+
+synth.onvoiceschanged = loadVoices;
+
+loadVoices();
+</script>
+
+</body>
+</html>
+
