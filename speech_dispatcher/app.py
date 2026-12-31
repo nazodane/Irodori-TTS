@@ -1653,6 +1653,7 @@ class ReaderWindow(_WindowBase):
         self._server_config_loading = False
         self._server_config_loaded = False
         self._server_config_eval_busy = False
+        self._server_config_restart_pending = False
         self._tag_catalog: tuple[TagEntry, ...] | None = None
         self._tag_autocompletes: list[TagAutocomplete] = []
 
@@ -1958,6 +1959,9 @@ class ReaderWindow(_WindowBase):
         save_button.set_hexpand(True)
         save_button.connect("clicked", self.on_server_config_save)
         buttons.append(save_button)
+        save_and_restart_button = Gtk.Button(label="保存してサーバー再起動")
+        save_and_restart_button.connect("clicked", self.on_server_config_save_and_restart)
+        buttons.append(save_and_restart_button)
         status_label = Gtk.Label(label="", xalign=0)
         status_label.set_wrap(True)
         status_label.set_selectable(True)
@@ -1966,6 +1970,7 @@ class ReaderWindow(_WindowBase):
             "expander": expander,
             "reload": reload_button,
             "save": save_button,
+            "save_and_restart": save_and_restart_button,
             "status": status_label,
         }
 
@@ -2090,9 +2095,10 @@ class ReaderWindow(_WindowBase):
 
     def _set_server_config_loaded(self, loaded: bool) -> None:
         self._server_config_loaded = loaded
-        save_button = self._server_config_widgets.get("save")
-        if save_button is not None:
-            save_button.set_sensitive(loaded)
+        for key in ("save", "save_and_restart"):
+            save_button = self._server_config_widgets.get(key)
+            if save_button is not None:
+                save_button.set_sensitive(loaded)
         if not self._server_config_eval_busy:
             for key in ("eval_reference", "eval_styled"):
                 button = self._server_config_widgets.get(key)
@@ -2101,11 +2107,11 @@ class ReaderWindow(_WindowBase):
 
     def _set_server_config_eval_busy(self, busy: bool) -> None:
         self._server_config_eval_busy = busy
-        for key in ("eval_reference", "eval_styled", "reload", "save"):
+        for key in ("eval_reference", "eval_styled", "reload", "save", "save_and_restart"):
             button = self._server_config_widgets.get(key)
             if button is None:
                 continue
-            if key == "save":
+            if key in {"save", "save_and_restart"}:
                 button.set_sensitive(not busy and self._server_config_loaded)
             elif key in {"eval_reference", "eval_styled"}:
                 button.set_sensitive(not busy and self._server_config_loaded)
@@ -2334,15 +2340,15 @@ class ReaderWindow(_WindowBase):
         self._load_server_config_voice_selector(next_name)
         self._set_server_config_status(f"音源 {name} を削除しました（保存で確定します）。")
 
-    def on_server_config_save(self, _button: Any) -> None:
+    def _save_server_config(self) -> bool:
         if self._server_config_eval_busy:
-            return
+            return False
         if not self._server_config_loaded:
             self._set_server_config_status("先に設定ファイルを読み込んでください。", error=True)
-            return
+            return False
         try:
             if not self._commit_server_config_voice_form():
-                return
+                return False
             data = build_server_config_data(
                 self._server_config_data,
                 self._read_server_config_global_form(),
@@ -2353,11 +2359,32 @@ class ReaderWindow(_WindowBase):
             message = f"保存に失敗しました: {exc}"
             self._set_server_config_status(message, error=True)
             print(f"speech_dispatcher/app.py: {message}", file=sys.stderr)
-            return
+            return False
         self._server_config_data = data
-        self._set_server_config_status(
-            "保存しました。Irodori-TTS デーモンを再起動すると反映されます。"
-        )
+        return True
+
+    def on_server_config_save(self, _button: Any) -> None:
+        if self._server_config_eval_busy:
+            return
+        if self._save_server_config():
+            self._set_server_config_status(
+                "保存しました。Irodori-TTS デーモンを再起動すると反映されます。"
+            )
+
+    def on_server_config_save_and_restart(self, _button: Any) -> None:
+        if self._server_config_eval_busy:
+            return
+        if IRODORI_SERVICE.unit in self._service_busy:
+            self._set_server_config_status(
+                "Irodori-TTS デーモンの操作中です。完了後にもう一度お試しください。",
+                error=True,
+            )
+            return
+        if not self._save_server_config():
+            return
+        self._server_config_restart_pending = True
+        self._set_server_config_status("保存しました。Irodori-TTS デーモンを再起動しています…")
+        self._start_service_task(IRODORI_SERVICE, "restart")
 
     def _current_server_config_for_evaluation(self) -> ServerConfig | None:
         if not self._server_config_loaded:
@@ -2766,6 +2793,23 @@ class ReaderWindow(_WindowBase):
             if status_error:
                 self._set_status(f"{service.label} の状態取得に失敗しました: {status_error}")
             return False
+
+        if (
+            getattr(self, "_server_config_restart_pending", False)
+            and service.unit == IRODORI_SERVICE_UNIT
+            and action == "restart"
+        ):
+            self._server_config_restart_pending = False
+            if action_error:
+                self._set_server_config_status(
+                    f"保存しましたが、Irodori-TTS デーモンの再起動に失敗しました: {action_error}",
+                    error=True,
+                )
+            else:
+                message = "保存して Irodori-TTS デーモンを再起動しました。"
+                if status_error:
+                    message += f"（状態取得エラー: {status_error}）"
+                self._set_server_config_status(message)
 
         action_label = SERVICE_ACTION_LABELS[action]
         if action_error:

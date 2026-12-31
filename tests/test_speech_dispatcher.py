@@ -2959,6 +2959,124 @@ class ReaderAppHelperTests(unittest.TestCase):
         )
         self.assertEqual(statuses, [])
 
+    def test_server_config_save_and_restart_button_flow(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        save_requests: list[bool] = []
+        save_ok = [True]
+        statuses: list[tuple[str, bool]] = []
+        tasks: list[tuple[Any, str]] = []
+
+        def save_config() -> bool:
+            save_requests.append(True)
+            return save_ok[0]
+
+        def set_status(text: str, *, error: bool = False) -> None:
+            statuses.append((text, error))
+
+        owner = SimpleNamespace(
+            _server_config_eval_busy=False,
+            _service_busy=set(),
+            _server_config_restart_pending=False,
+            _save_server_config=save_config,
+            _set_server_config_status=set_status,
+            _start_service_task=lambda service, action: tasks.append((service, action)),
+        )
+        owner._service_busy.add(reader_app.IRODORI_SERVICE.unit)
+        reader_app.ReaderWindow.on_server_config_save_and_restart(owner, None)
+        self.assertEqual(save_requests, [])
+        self.assertEqual(tasks, [])
+        self.assertEqual(statuses[-1][1], True)
+        self.assertIn("操作中", statuses[-1][0])
+
+        owner._service_busy.clear()
+        statuses.clear()
+        save_ok[0] = False
+        reader_app.ReaderWindow.on_server_config_save_and_restart(owner, None)
+        self.assertEqual(save_requests, [True])
+        self.assertEqual(tasks, [])
+        self.assertEqual(statuses, [])
+
+        save_ok[0] = True
+        reader_app.ReaderWindow.on_server_config_save_and_restart(owner, None)
+        self.assertEqual(save_requests, [True, True])
+        self.assertEqual(tasks, [(reader_app.IRODORI_SERVICE, "restart")])
+        self.assertTrue(owner._server_config_restart_pending)
+        self.assertEqual(statuses[-1][1], False)
+        self.assertIn("再起動しています", statuses[-1][0])
+
+    def test_service_task_done_reports_server_config_save_and_restart(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        class _Widget:
+            def __init__(self) -> None:
+                self.text = ""
+                self.tooltip = ""
+
+            def set_sensitive(self, _value: bool) -> None:
+                pass
+
+            def set_text(self, value: str) -> None:
+                self.text = value
+
+            def set_tooltip_text(self, value: str) -> None:
+                self.tooltip = value
+
+            def get_visible(self) -> bool:
+                return False
+
+        unit = reader_app.IRODORI_SERVICE.unit
+        for action_error in (None, "restart failed"):
+            with self.subTest(action_error=action_error):
+                widgets = {
+                    name: _Widget()
+                    for name in (
+                        "refresh",
+                        "log_button",
+                        "start",
+                        "stop",
+                        "restart",
+                        "enable",
+                        "disable",
+                        "log_box",
+                        "status",
+                    )
+                }
+                config_statuses: list[tuple[str, bool]] = []
+                owner = SimpleNamespace(
+                    _closing=False,
+                    _service_busy={unit},
+                    _service_widgets={unit: widgets},
+                    _service_status={},
+                    _server_config_restart_pending=True,
+                    _set_status=lambda *_args, **_kwargs: None,
+                    _set_server_config_status=(
+                        lambda text, error=False, target=config_statuses: target.append(
+                            (text, error)
+                        )
+                    ),
+                )
+                status = reader_app.ServiceStatus(unit, "loaded", "active", "running", "enabled")
+                result = reader_app.ReaderWindow._service_task_done(
+                    owner,
+                    reader_app.IRODORI_SERVICE,
+                    "restart",
+                    status,
+                    action_error,
+                    None,
+                )
+                self.assertFalse(result)
+                self.assertFalse(owner._server_config_restart_pending)
+                self.assertEqual(len(config_statuses), 1)
+                message, is_error = config_statuses[0]
+                if action_error is None:
+                    self.assertFalse(is_error)
+                    self.assertEqual(message, "保存して Irodori-TTS デーモンを再起動しました。")
+                else:
+                    self.assertTrue(is_error)
+                    self.assertIn("再起動に失敗しました", message)
+                    self.assertIn(action_error, message)
+
     def test_server_config_editor_roundtrip_and_validation(self) -> None:
         from speech_dispatcher import app as reader_app
 
