@@ -511,6 +511,50 @@ def build_server_config_data(
     return data
 
 
+def default_voice_evaluation_output_path(voice_name: str, mode: str) -> Path:
+    """Return the predictable WAV path used to audition a voice evaluation result."""
+    if mode not in {"reference", "styled"}:
+        raise ValueError(f"Unknown evaluation mode: {mode!r}")
+    safe_name = "".join(
+        char if char.isalnum() or char in "-_." else "_" for char in voice_name.strip()
+    )
+    if not safe_name or safe_name in {".", ".."}:
+        raise ValueError(f"Invalid voice name for an output file: {voice_name!r}")
+    cache_root = os.environ.get("XDG_CACHE_HOME")
+    base = Path(cache_root).expanduser() if cache_root else Path.home() / ".cache"
+    return base / "irodori-tts-spd" / "voice-evaluations" / f"{safe_name}-{mode}.wav"
+
+
+def format_voice_evaluation_result(result: Any) -> str:
+    """Render one voice evaluation result for the Japanese configuration panel."""
+    from speech_dispatcher.voice_evaluation import format_metrics
+
+    labels = {"reference": "参照音源", "styled": "style captionなど適用後"}
+    label = labels.get(result.mode, result.mode)
+    lines = [f"{label}: {format_metrics(result.metrics)}"]
+    if result.score is None:
+        lines.append("総合スコア: プリセット定義のない音源名のためなし")
+    else:
+        lines.append(f"総合スコア: {result.score:+.2f}")
+    lines.append(f"アーティファクト={result.artifact:.1f} こもり={result.muffle:.1f}")
+    for stage, report in (
+        ("AudioSR前", result.aadd_before),
+        ("AudioSR後", result.aadd_after),
+    ):
+        if not report.get("available"):
+            lines.append(f"AADD（{stage}）: 利用不可 ({report.get('error', '不明')})")
+        elif report.get("detected"):
+            names = ", ".join(str(name) for name in report["detected"])
+            lines.append(f"AADD（{stage}）: 劣化を検出 ({names})")
+        else:
+            lines.append(f"AADD（{stage}）: 劣化なし")
+    if result.output_wav is not None:
+        lines.append(f"復元音声: {result.output_wav}")
+    for warning in result.warnings:
+        lines.append(f"警告: {warning}")
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class ManagedService:
     """A systemd --user service exposed in the reader window."""
@@ -1059,6 +1103,7 @@ class ReaderWindow(_WindowBase):
         self._server_config_widgets: dict[str, Any] = {}
         self._server_config_loading = False
         self._server_config_loaded = False
+        self._server_config_eval_busy = False
 
         window_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         window_box.set_margin_top(18)
@@ -1442,6 +1487,27 @@ class ReaderWindow(_WindowBase):
         self._append_config_entry(box, "voice_text_suffix", "text_suffix")
         self._append_config_entry(box, "voice_duration_scale", "duration_scale")
         self._append_config_entry(box, "voice_seed", "seed（空欄で未指定）")
+        eval_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.append(eval_row)
+        reference_eval_button = Gtk.Button(label="参照音源を評価")
+        reference_eval_button.set_hexpand(True)
+        reference_eval_button.connect(
+            "clicked", lambda _button: self.on_server_config_evaluate("reference")
+        )
+        eval_row.append(reference_eval_button)
+        styled_eval_button = Gtk.Button(label="style captionなど適用後を評価")
+        styled_eval_button.set_hexpand(True)
+        styled_eval_button.connect(
+            "clicked", lambda _button: self.on_server_config_evaluate("styled")
+        )
+        eval_row.append(styled_eval_button)
+        self._server_config_widgets["eval_reference"] = reference_eval_button
+        self._server_config_widgets["eval_styled"] = styled_eval_button
+        eval_status = Gtk.Label(label="", xalign=0)
+        eval_status.set_wrap(True)
+        eval_status.set_selectable(True)
+        box.append(eval_status)
+        self._server_config_widgets["eval_status"] = eval_status
         note = Gtk.Label(
             label=(
                 "ref_wav と voice_caption はどちらか一方だけ指定できます。"
@@ -1469,6 +1535,24 @@ class ReaderWindow(_WindowBase):
         save_button = self._server_config_widgets.get("save")
         if save_button is not None:
             save_button.set_sensitive(loaded)
+        if not self._server_config_eval_busy:
+            for key in ("eval_reference", "eval_styled"):
+                button = self._server_config_widgets.get(key)
+                if button is not None:
+                    button.set_sensitive(loaded)
+
+    def _set_server_config_eval_busy(self, busy: bool) -> None:
+        self._server_config_eval_busy = busy
+        for key in ("eval_reference", "eval_styled", "reload", "save"):
+            button = self._server_config_widgets.get(key)
+            if button is None:
+                continue
+            if key == "save":
+                button.set_sensitive(not busy and self._server_config_loaded)
+            elif key in {"eval_reference", "eval_styled"}:
+                button.set_sensitive(not busy and self._server_config_loaded)
+            else:
+                button.set_sensitive(not busy)
 
     def _populate_server_config_global_form(self, values: dict[str, Any]) -> None:
         widgets = self._server_config_widgets
@@ -1599,6 +1683,9 @@ class ReaderWindow(_WindowBase):
 
     def _reload_server_config(self) -> None:
         previous = self._selected_server_config_voice
+        eval_status = self._server_config_widgets.get("eval_status")
+        if eval_status is not None:
+            eval_status.set_text("")
         try:
             data = load_server_config_data(self._server_config_path)
             values = server_config_form_values(data, self._server_config_path)
@@ -1623,6 +1710,8 @@ class ReaderWindow(_WindowBase):
         )
 
     def on_server_config_reload(self, _button: Any) -> None:
+        if self._server_config_eval_busy:
+            return
         self._reload_server_config()
 
     def on_server_config_voice_changed(self, dropdown: Any, _pspec: Any) -> None:
@@ -1688,6 +1777,8 @@ class ReaderWindow(_WindowBase):
         self._set_server_config_status(f"音源 {name} を削除しました（保存で確定します）。")
 
     def on_server_config_save(self, _button: Any) -> None:
+        if self._server_config_eval_busy:
+            return
         if not self._server_config_loaded:
             self._set_server_config_status("先に設定ファイルを読み込んでください。", error=True)
             return
@@ -1709,6 +1800,97 @@ class ReaderWindow(_WindowBase):
         self._set_server_config_status(
             "保存しました。Irodori-TTS デーモンを再起動すると反映されます。"
         )
+
+    def _current_server_config_for_evaluation(self) -> ServerConfig | None:
+        if not self._server_config_loaded:
+            self._set_server_config_status("先に設定ファイルを読み込んでください。", error=True)
+            return None
+        if not self._commit_server_config_voice_form():
+            return None
+        try:
+            form_values = self._read_server_config_global_form()
+            data = build_server_config_data(
+                self._server_config_data,
+                form_values,
+                self._server_config_voices,
+            )
+            return ServerConfig.from_dict(data, base_dir=self._server_config_path.resolve().parent)
+        except Exception as exc:
+            self._set_server_config_status(f"評価前の設定確認に失敗しました: {exc}", error=True)
+            return None
+
+    def on_server_config_evaluate(self, mode: str) -> None:
+        if self._server_config_eval_busy:
+            return
+        if mode not in {"reference", "styled"}:
+            self._set_server_config_status(f"不明な評価種別です: {mode!r}", error=True)
+            return
+        name = self._selected_server_config_voice
+        if name is None:
+            self._set_server_config_status("評価する音源を選択してください。", error=True)
+            return
+        cfg = self._current_server_config_for_evaluation()
+        if cfg is None:
+            return
+        try:
+            output_path = default_voice_evaluation_output_path(name, mode)
+        except ValueError as exc:
+            self._set_server_config_status(str(exc), error=True)
+            return
+        label = "参照音源" if mode == "reference" else "style captionなど適用後"
+        self._set_server_config_eval_busy(True)
+        eval_status = self._server_config_widgets.get("eval_status")
+        if eval_status is not None:
+            eval_status.remove_css_class("error")
+            eval_status.set_text(f"{label}を評価中…（AudioSRとAADDを実行します）")
+        thread = threading.Thread(
+            target=self._server_config_evaluation_worker,
+            args=(cfg, name, mode, output_path),
+            name=f"speech-voice-eval-{mode}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _server_config_evaluation_worker(
+        self,
+        cfg: ServerConfig,
+        name: str,
+        mode: str,
+        output_path: Path,
+    ) -> None:
+        result: Any = None
+        error: str | None = None
+        try:
+            from speech_dispatcher.voice_evaluation import evaluate_voice_profile
+
+            result = evaluate_voice_profile(cfg, name, mode, output_wav=output_path)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._server_config_evaluation_done, mode, result, error)
+
+    def _server_config_evaluation_done(
+        self,
+        mode: str,
+        result: Any,
+        error: str | None,
+    ) -> bool:
+        if self._closing:
+            return False
+        self._set_server_config_eval_busy(False)
+        eval_status = self._server_config_widgets.get("eval_status")
+        if error is not None:
+            label = "参照音源" if mode == "reference" else "style captionなど適用後"
+            message = f"{label}の評価に失敗しました: {error}"
+            if eval_status is not None:
+                eval_status.add_css_class("error")
+                eval_status.set_text(message)
+            print(f"speech_dispatcher/app.py: {message}", file=sys.stderr)
+            return False
+        if eval_status is not None:
+            eval_status.remove_css_class("error")
+            eval_status.set_text(format_voice_evaluation_result(result))
+        return False
 
     def _build_setup_controls(self, panel: Any) -> None:
         heading = Gtk.Label(label="セットアップ", xalign=0)

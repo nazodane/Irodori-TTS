@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import torch
 
-from speech_dispatcher import client, long_text, server
+from speech_dispatcher import client, long_text, server, voice_evaluation
 from speech_dispatcher.config import (
     ServerConfig,
     VoiceProfile,
@@ -234,8 +234,8 @@ class ConfigAndMappingTests(unittest.TestCase):
             "e_hf": 0.5,
         }
         self.assertGreater(
-            tune_voices.score_candidate(whisper_spec, good_whisper),
-            tune_voices.score_candidate(whisper_spec, bad_boomy),
+            voice_evaluation.score_candidate(whisper_spec, good_whisper),
+            voice_evaluation.score_candidate(whisper_spec, bad_boomy),
         )
 
         male_spec = next(s for s in tune_voices.PRESET_SPECS if s.name == "deep_male")
@@ -262,11 +262,11 @@ class ConfigAndMappingTests(unittest.TestCase):
         }
         high_male = {**good_male, "yin_f0": 185.0, "cep_f0": 185.0}
         self.assertGreater(
-            tune_voices.score_candidate(male_spec, good_male),
-            tune_voices.score_candidate(male_spec, high_male),
+            voice_evaluation.score_candidate(male_spec, good_male),
+            voice_evaluation.score_candidate(male_spec, high_male),
         )
-        self.assertEqual(tune_voices.artifact_penalty(good_male), 0.0)
-        self.assertEqual(tune_voices.muffle_penalty(good_male), 0.0)
+        self.assertEqual(voice_evaluation.artifact_penalty(good_male), 0.0)
+        self.assertEqual(voice_evaluation.muffle_penalty(good_male), 0.0)
         for artifact in (
             {"click_rate": 0.5},
             {"spectral_flatness": 0.12},
@@ -274,22 +274,22 @@ class ConfigAndMappingTests(unittest.TestCase):
             {"hf_stability": 0.96},
         ):
             bad = {**good_male, **artifact}
-            self.assertGreater(tune_voices.artifact_penalty(bad), 0.0)
+            self.assertGreater(voice_evaluation.artifact_penalty(bad), 0.0)
             self.assertLess(
-                tune_voices.score_candidate(male_spec, bad),
-                tune_voices.score_candidate(male_spec, good_male),
+                voice_evaluation.score_candidate(male_spec, bad),
+                voice_evaluation.score_candidate(male_spec, good_male),
             )
         muffled = {**good_male, "presence_db": -30.0}
-        self.assertGreater(tune_voices.muffle_penalty(muffled), 0.0)
+        self.assertGreater(voice_evaluation.muffle_penalty(muffled), 0.0)
         self.assertLess(
-            tune_voices.score_candidate(male_spec, muffled),
-            tune_voices.score_candidate(male_spec, good_male),
+            voice_evaluation.score_candidate(male_spec, muffled),
+            voice_evaluation.score_candidate(male_spec, good_male),
         )
         hollow = {**good_male, "hf_presence_db": -24.0}
-        self.assertGreater(tune_voices.muffle_penalty(hollow), 0.0)
+        self.assertGreater(voice_evaluation.muffle_penalty(hollow), 0.0)
         self.assertLess(
-            tune_voices.score_candidate(male_spec, hollow),
-            tune_voices.score_candidate(male_spec, good_male),
+            voice_evaluation.score_candidate(male_spec, hollow),
+            voice_evaluation.score_candidate(male_spec, good_male),
         )
 
     def test_girl_reference_voice_matches_preset_parameters(self) -> None:
@@ -299,19 +299,253 @@ class ConfigAndMappingTests(unittest.TestCase):
 
         spec = next(s for s in tune_voices.PRESET_SPECS if s.name == "girl")
         wav, sr = sf.read(REPO_ROOT / "speech_dispatcher" / "voices" / "girl.wav", dtype="float32")
-        metrics = tune_voices.measure_audio(wav, sr)
+        metrics = voice_evaluation.measure_audio(wav, sr)
         self.assertAlmostEqual(spec.f0_target, 348.0)
         self.assertLessEqual(abs(metrics["cep_f0"] - spec.f0_target), spec.f0_tol)
         self.assertGreaterEqual(metrics["cent"], spec.cent_min)
         self.assertLessEqual(metrics["cent"], spec.cent_max)
         self.assertLessEqual(metrics["e_low"], spec.e_low_max)
-        self.assertEqual(tune_voices.muffle_penalty(metrics), 0.0)
-        self.assertEqual(tune_voices.artifact_penalty(metrics), 0.0)
+        self.assertEqual(voice_evaluation.muffle_penalty(metrics), 0.0)
+        self.assertEqual(voice_evaluation.artifact_penalty(metrics), 0.0)
+
+    def test_evaluate_reference_audio_restores_then_runs_aadd_and_reports(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        metrics = {
+            "dur": 5.8,
+            "yin_f0": 100.0,
+            "cep_f0": 98.0,
+            "iqr_st": 3.8,
+            "periodic": 25.0,
+            "cent": 1500.0,
+            "roll": 2800.0,
+            "e_low": 55.0,
+            "e_mid": 25.0,
+            "e_pres": 18.0,
+            "e_hf": 2.0,
+            "e_air": 0.2,
+            "rms_db": -17.0,
+            "click_rate": 0.0,
+            "spectral_flatness": 0.001,
+            "hf_concentration": 0.65,
+            "hf_stability": 0.76,
+            "presence_db": -8.0,
+            "hf_presence_db": -8.0,
+        }
+        events: list[tuple[Any, ...]] = []
+
+        def fake_aadd(path: Path, *, detector: Any = None) -> dict[str, Any]:
+            events.append(("aadd", Path(path).name, Path(path).is_file()))
+            if len(events) == 1:
+                return {"available": True, "detected": {"noise": 0.9}}
+            return {"available": True, "detected": {}}
+
+        def fake_evaluate(upscaler: Any, spec: Any, wav: Any, sample_rate: int) -> Any:
+            events.append(("evaluate", sample_rate, spec))
+            return np.full_like(wav, 0.25), 48000, metrics, 7.5
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "ref.wav"
+            output = Path(tmp) / "restored.wav"
+            sf.write(source, np.zeros(4800, dtype=np.float32), 24000)
+            with (
+                patch.object(voice_evaluation, "diagnose_audio_aadd", side_effect=fake_aadd),
+                patch.object(voice_evaluation, "evaluate_audio", side_effect=fake_evaluate),
+            ):
+                result = voice_evaluation.evaluate_reference_audio(
+                    source, upscaler=object(), spec=None, output_wav=output
+                )
+            self.assertEqual(
+                events,
+                [
+                    ("aadd", "ref.wav", True),
+                    ("evaluate", 24000, None),
+                    ("aadd", "restored.wav", True),
+                ],
+            )
+            self.assertTrue(output.is_file())
+            restored, sample_rate = sf.read(output, dtype="float32")
+            self.assertEqual(sample_rate, 48000)
+            np.testing.assert_allclose(restored, np.full_like(restored, 0.25), atol=1e-4)
+        self.assertEqual(result.mode, "reference")
+        self.assertEqual(result.score, 7.5)
+        self.assertEqual(result.artifact, 0.0)
+        self.assertEqual(result.muffle, 0.0)
+        self.assertEqual(result.output_wav, output)
+        self.assertTrue(any("AADD（AudioSR前）" in item for item in result.warnings))
+        self.assertFalse(any("AADD（AudioSR後）" in item for item in result.warnings))
+
+    def test_evaluate_styled_voice_synthesizes_and_checks_both_aadd_stages(self) -> None:
+        import numpy as np
+
+        metrics = {
+            "dur": 5.8,
+            "yin_f0": 100.0,
+            "cep_f0": 98.0,
+            "iqr_st": 3.8,
+            "periodic": 25.0,
+            "cent": 1500.0,
+            "roll": 2800.0,
+            "e_low": 55.0,
+            "e_mid": 25.0,
+            "e_pres": 18.0,
+            "e_hf": 2.0,
+            "e_air": 0.2,
+            "rms_db": -17.0,
+            "click_rate": 0.0,
+            "spectral_flatness": 0.001,
+            "hf_concentration": 0.65,
+            "hf_stability": 0.76,
+            "presence_db": -8.0,
+            "hf_presence_db": -8.0,
+        }
+        cfg = ServerConfig.from_dict(
+            {
+                "voices": {
+                    "girl": {
+                        "style_caption": "明るく話す",
+                        "text_prefix": "[cheerful]",
+                    }
+                }
+            }
+        )
+        events: list[tuple[Any, ...]] = []
+
+        def fake_aadd(path: Path, *, detector: Any = None) -> dict[str, Any]:
+            events.append(("aadd", Path(path).name, Path(path).is_file()))
+            return {"available": True, "detected": {"hiss": 0.5} if len(events) == 1 else {}}
+
+        def fake_evaluate(upscaler: Any, spec: Any, wav: Any, sample_rate: int) -> Any:
+            events.append(("evaluate", sample_rate, float(wav[0])))
+            return np.full_like(wav, 0.1), 48000, metrics, -1.25
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "styled.wav"
+            with (
+                patch.object(
+                    voice_evaluation,
+                    "synthesize_profile_audio",
+                    return_value=(np.array([0.4], dtype=np.float32), 24000),
+                ) as synth,
+                patch.object(voice_evaluation, "diagnose_audio_aadd", side_effect=fake_aadd),
+                patch.object(voice_evaluation, "evaluate_audio", side_effect=fake_evaluate),
+            ):
+                result = voice_evaluation.evaluate_styled_voice(
+                    cfg, "girl", upscaler=object(), output_wav=output
+                )
+            synth.assert_called_once_with(
+                cfg, cfg.voices["girl"], text=voice_evaluation.DEFAULT_VERIFY_TEXT
+            )
+            self.assertEqual([event[0] for event in events], ["aadd", "evaluate", "aadd"])
+            self.assertEqual(events[0][2], True)
+            self.assertEqual(events[1][0:2], ("evaluate", 24000))
+            self.assertAlmostEqual(events[1][2], 0.4, places=5)
+            self.assertEqual(events[2][1], "styled.wav")
+            self.assertEqual(events[2][2], True)
+            self.assertTrue(output.is_file())
+        self.assertEqual(result.mode, "styled")
+        self.assertEqual(result.score, -1.25)
+        self.assertTrue(any("hiss" in item for item in result.warnings))
+
+    def test_synthesize_profile_audio_applies_profile_and_runtime_settings(self) -> None:
+        captured: dict[str, Any] = {}
+
+        class _FakeRuntime:
+            def synthesize(self, request: Any, log_fn: Any = None) -> Any:
+                captured["request"] = request
+                return SimpleNamespace(
+                    audio=torch.full((1, 8), 0.5, dtype=torch.float32),
+                    sample_rate=24000,
+                )
+
+        class _FakeInferenceRuntime:
+            @classmethod
+            def from_key(cls, key: Any) -> _FakeRuntime:
+                captured["key"] = key
+                return _FakeRuntime()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint_path = Path(tmp) / "model.pt"
+            checkpoint_path.write_bytes(b"fake checkpoint")
+            cfg = ServerConfig.from_dict(
+                {
+                    "checkpoint": str(checkpoint_path),
+                    "t_schedule_mode": "sway",
+                    "num_steps": 12,
+                    "cfg_guidance_mode": "alternating",
+                    "cfg_scale_text": 2.5,
+                    "cfg_scale_speaker": 4.5,
+                    "cfg_scale_voice": 3.5,
+                    "cfg_scale_style": 6.5,
+                    "rf_cuda_graph": False,
+                    "mf_cuda_graph": False,
+                    "trim_tail": False,
+                    "model_device": "cpu",
+                    "voices": {
+                        "girl": {
+                            "ref_wav": "voices/girl.wav",
+                            "style_caption": "明るく話す",
+                            "text_prefix": "[cheerful]",
+                            "text_suffix": "",
+                            "duration_scale": 0.95,
+                            "seed": 42,
+                        }
+                    },
+                },
+                base_dir=Path(tmp),
+            )
+            fake_module = SimpleNamespace(
+                InferenceRuntime=_FakeInferenceRuntime,
+                RuntimeKey=lambda **kwargs: SimpleNamespace(**kwargs),
+                SamplingRequest=lambda **kwargs: SimpleNamespace(**kwargs),
+                default_runtime_device=lambda: "cpu",
+                download_hf_checkpoint=lambda repo: "/tmp/fake-checkpoint.pt",
+            )
+            with (
+                patch.dict(sys.modules, {"irodori_tts.inference_runtime": fake_module}),
+                patch.object(
+                    voice_evaluation, "_requires_low_vram_serialization", return_value=False
+                ),
+            ):
+                wav, sample_rate = voice_evaluation.synthesize_profile_audio(
+                    cfg, cfg.voices["girl"], text="本文です。", seed=99
+                )
+        self.assertEqual(sample_rate, 24000)
+        self.assertAlmostEqual(float(wav[0]), 0.5)
+        key = captured["key"]
+        self.assertEqual(key.checkpoint, str(checkpoint_path.resolve()))
+        self.assertEqual(key.model_device, "cpu")
+        self.assertEqual(key.model_precision, "fp32")
+        request = captured["request"]
+        self.assertEqual(request.text, "[cheerful]本文です。")
+        self.assertEqual(request.style_caption, "明るく話す")
+        self.assertEqual(request.ref_wav, str((Path(tmp) / "voices" / "girl.wav").resolve()))
+        self.assertEqual(request.duration_scale, 0.95)
+        self.assertEqual(request.seed, 42)
+        self.assertEqual(request.cfg_scale_text, 2.5)
+        self.assertEqual(request.cfg_scale_speaker, 4.5)
+        self.assertEqual(request.cfg_scale_voice, 3.5)
+        self.assertEqual(request.cfg_scale_style, 6.5)
+        self.assertEqual(request.cfg_scale_tag, 5.5)
+        self.assertEqual(request.t_schedule_mode, "sway")
+        self.assertEqual(request.num_steps, 12)
+        self.assertEqual(request.cfg_guidance_mode, "alternating")
+        self.assertFalse(request.rf_cuda_graph)
+        self.assertFalse(request.mf_cuda_graph)
+        self.assertFalse(request.trim_tail)
+
+    def test_evaluate_voice_profile_validates_mode_and_reference_source(self) -> None:
+        cfg = ServerConfig.from_dict({"voices": {"default": {}}})
+        with self.assertRaisesRegex(ValueError, "Unknown evaluation mode"):
+            voice_evaluation.evaluate_voice_profile(cfg, "default", "other", upscaler=object())
+        with self.assertRaisesRegex(ValueError, "ref_wav"):
+            voice_evaluation.evaluate_voice_profile(cfg, "default", "reference", upscaler=object())
+        with self.assertRaisesRegex(ValueError, "Unknown voice profile"):
+            voice_evaluation.evaluate_voice_profile(cfg, "missing", "styled", upscaler=object())
 
     def test_tune_voices_measure_audio_detects_clicks_and_metallic_artifacts(self) -> None:
         import numpy as np
-
-        from speech_dispatcher import tune_voices
 
         sr = 48000
         t = np.arange(sr * 2) / sr
@@ -323,42 +557,42 @@ class ConfigAndMappingTests(unittest.TestCase):
             clean += amp * np.sin(k * phase)
         clean = (clean * (0.5 + 0.5 * np.sin(2 * np.pi * 2 * t) ** 2)).astype(np.float32)
 
-        clean_metrics = tune_voices.measure_audio(clean, sr)
+        clean_metrics = voice_evaluation.measure_audio(clean, sr)
         self.assertEqual(clean_metrics["click_rate"], 0.0)
-        self.assertEqual(tune_voices.artifact_penalty(clean_metrics), 0.0)
-        self.assertEqual(tune_voices.muffle_penalty(clean_metrics), 0.0)
+        self.assertEqual(voice_evaluation.artifact_penalty(clean_metrics), 0.0)
+        self.assertEqual(voice_evaluation.muffle_penalty(clean_metrics), 0.0)
 
         from scipy import signal
 
         dull = signal.sosfiltfilt(
             signal.butter(4, 2000.0, btype="low", fs=sr, output="sos"), clean
         ).astype(np.float32)
-        dull_metrics = tune_voices.measure_audio(dull, sr)
+        dull_metrics = voice_evaluation.measure_audio(dull, sr)
         self.assertLess(dull_metrics["presence_db"], clean_metrics["presence_db"] - 6.0)
         self.assertLess(dull_metrics["hf_presence_db"], clean_metrics["hf_presence_db"] - 6.0)
-        self.assertGreater(tune_voices.muffle_penalty(dull_metrics), 0.0)
+        self.assertGreater(voice_evaluation.muffle_penalty(dull_metrics), 0.0)
 
         clicky = clean.copy()
         clicky[sr] += 0.2
-        click_metrics = tune_voices.measure_audio(clicky, sr)
+        click_metrics = voice_evaluation.measure_audio(clicky, sr)
         self.assertGreater(click_metrics["click_rate"], 0.0)
-        self.assertGreater(tune_voices.artifact_penalty(click_metrics), 0.0)
+        self.assertGreater(voice_evaluation.artifact_penalty(click_metrics), 0.0)
 
         rng = np.random.default_rng(1)
         noisy = clean + 0.03 * rng.normal(size=len(clean)).astype(np.float32)
-        noise_metrics = tune_voices.measure_audio(noisy, sr)
+        noise_metrics = voice_evaluation.measure_audio(noisy, sr)
         self.assertGreater(noise_metrics["spectral_flatness"], clean_metrics["spectral_flatness"])
-        self.assertGreater(tune_voices.artifact_penalty(noise_metrics), 0.0)
+        self.assertGreater(voice_evaluation.artifact_penalty(noise_metrics), 0.0)
 
         metallic = (
             clean
             + 0.06 * np.sin(2 * np.pi * 3100 * t).astype(np.float32)
             + 0.05 * np.sin(2 * np.pi * 4700 * t).astype(np.float32)
         )
-        metallic_metrics = tune_voices.measure_audio(metallic, sr)
+        metallic_metrics = voice_evaluation.measure_audio(metallic, sr)
         self.assertGreater(metallic_metrics["hf_concentration"], 0.88)
         self.assertGreater(metallic_metrics["hf_stability"], 0.88)
-        self.assertGreater(tune_voices.artifact_penalty(metallic_metrics), 0.0)
+        self.assertGreater(voice_evaluation.artifact_penalty(metallic_metrics), 0.0)
 
     def test_tune_voices_rejects_invalid_cli_before_loading_model(self) -> None:
         from speech_dispatcher import tune_voices
@@ -483,22 +717,20 @@ class ConfigAndMappingTests(unittest.TestCase):
                     tune_voices.AudioSRUpscaler(calibration=bad_calibration)
         with self.assertRaisesRegex(FileNotFoundError, "calibration file not found"):
             tune_voices.AudioSRUpscaler(calibration="/nonexistent/calibration.pt")
-        self.assertTrue(tune_voices._requires_low_vram_serialization("cuda", "cpu"))
-        self.assertTrue(tune_voices._requires_low_vram_serialization("cpu", "cuda:1"))
-        self.assertFalse(tune_voices._requires_low_vram_serialization("cpu", "cpu"))
-        self.assertFalse(tune_voices._requires_low_vram_serialization("mps", "cpu"))
+        self.assertTrue(voice_evaluation._requires_low_vram_serialization("cuda", "cpu"))
+        self.assertTrue(voice_evaluation._requires_low_vram_serialization("cpu", "cuda:1"))
+        self.assertFalse(voice_evaluation._requires_low_vram_serialization("cpu", "cpu"))
+        self.assertFalse(voice_evaluation._requires_low_vram_serialization("mps", "cpu"))
 
     def test_tune_voices_validates_local_audiosr_checkout(self) -> None:
-        from speech_dispatcher import tune_voices
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with self.assertRaisesRegex(FileNotFoundError, "AudioSR repository not found"):
-                tune_voices._validate_audiosr_repo(root)
+                voice_evaluation._validate_audiosr_repo(root)
             package = root / "audiosr"
             package.mkdir()
             (package / "__init__.py").write_text("", encoding="utf-8")
-            self.assertEqual(tune_voices._validate_audiosr_repo(root), root.resolve())
+            self.assertEqual(voice_evaluation._validate_audiosr_repo(root), root.resolve())
 
     def test_audiosr_upscaler_loads_once_and_processes_48k_audio(self) -> None:
         import numpy as np
@@ -552,7 +784,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             calibration="off",
         )
         with patch.object(
-            tune_voices,
+            voice_evaluation,
             "_load_audiosr_components",
             return_value=(fake_build_model, fake_super_resolution_batch),
         ):
@@ -595,7 +827,7 @@ class ConfigAndMappingTests(unittest.TestCase):
                 return self
 
         with patch.object(
-            tune_voices,
+            voice_evaluation,
             "_load_audiosr_components",
             return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
         ):
@@ -647,12 +879,12 @@ class ConfigAndMappingTests(unittest.TestCase):
         calibration_model = object()
         with (
             patch.object(
-                tune_voices,
+                voice_evaluation,
                 "_load_audiosr_components",
                 return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
             ),
             patch.object(
-                tune_voices,
+                voice_evaluation,
                 "_load_audiosr_calibration",
                 return_value=(fake_calibration_module, calibration_model),
             ) as load_calibration,
@@ -670,7 +902,7 @@ class ConfigAndMappingTests(unittest.TestCase):
             float(np.max(np.abs(waveform))),
         )
         with self.assertRaisesRegex(RuntimeError, "Calibration source shape"):
-            tune_voices._apply_audiosr_calibration(
+            voice_evaluation._apply_audiosr_calibration(
                 fake_calibration_module,
                 calibration_model,
                 np.zeros(10, dtype=np.float32),
@@ -703,12 +935,12 @@ class ConfigAndMappingTests(unittest.TestCase):
         for module in bad_modules:
             with (
                 patch.object(
-                    tune_voices,
+                    voice_evaluation,
                     "_load_audiosr_components",
                     return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
                 ),
                 patch.object(
-                    tune_voices, "_load_audiosr_calibration", return_value=(module, object())
+                    voice_evaluation, "_load_audiosr_calibration", return_value=(module, object())
                 ),
                 self.assertRaisesRegex(RuntimeError, "calibration"),
             ):
@@ -719,14 +951,12 @@ class ConfigAndMappingTests(unittest.TestCase):
     def test_audiosr_bundled_calibration_tempering_overshoot(self) -> None:
         import numpy as np
 
-        from speech_dispatcher import tune_voices
-
         sr = 48000
         t = np.arange(sr) / sr
         source = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
         restored = (source + 0.2 * np.sin(2 * np.pi * 14000 * t)).astype(np.float32)
-        module, model = tune_voices._load_audiosr_calibration("bundled")
-        calibrated = tune_voices._apply_audiosr_calibration(module, model, restored, source)
+        module, model = voice_evaluation._load_audiosr_calibration("bundled")
+        calibrated = voice_evaluation._apply_audiosr_calibration(module, model, restored, source)
         freqs = np.fft.rfftfreq(sr, d=1 / sr)
         before = np.abs(np.fft.rfft(restored))
         after = np.abs(np.fft.rfft(calibrated))
@@ -761,7 +991,7 @@ class ConfigAndMappingTests(unittest.TestCase):
                 return self
 
         with patch.object(
-            tune_voices,
+            voice_evaluation,
             "_load_audiosr_components",
             return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
         ):
@@ -811,7 +1041,9 @@ class ConfigAndMappingTests(unittest.TestCase):
             upscaler = tune_voices.AudioSRUpscaler(calibration="off")
             with (
                 patch.object(
-                    tune_voices, "_load_audiosr_components", side_effect=make_loader(results)
+                    voice_evaluation,
+                    "_load_audiosr_components",
+                    side_effect=make_loader(results),
                 ),
                 self.assertRaisesRegex(RuntimeError, pattern),
             ):
@@ -819,7 +1051,7 @@ class ConfigAndMappingTests(unittest.TestCase):
 
         with (
             patch.object(
-                tune_voices,
+                voice_evaluation,
                 "_load_audiosr_components",
                 return_value=(lambda **kwargs: object(), lambda *args, **kwargs: []),
             ),
@@ -854,12 +1086,12 @@ class ConfigAndMappingTests(unittest.TestCase):
         upscaler = tune_voices.AudioSRUpscaler(device="cuda:0", calibration="off")
         with (
             patch.object(
-                tune_voices,
+                voice_evaluation,
                 "_load_audiosr_components",
                 return_value=(lambda **kwargs: _FakeModel(), fake_super_resolution_batch),
             ),
             patch.object(
-                tune_voices,
+                voice_evaluation,
                 "_release_device_cache",
                 side_effect=lambda device: events.append(("release", str(device))),
             ),
@@ -903,10 +1135,10 @@ class ConfigAndMappingTests(unittest.TestCase):
 
         spec = tune_voices.PRESET_SPECS[0]
         with (
-            patch.object(tune_voices, "measure_audio", side_effect=fake_measure_audio),
-            patch.object(tune_voices, "score_candidate", side_effect=fake_score_candidate),
+            patch.object(voice_evaluation, "measure_audio", side_effect=fake_measure_audio),
+            patch.object(voice_evaluation, "score_candidate", side_effect=fake_score_candidate),
         ):
-            wav, sr, metrics, score = tune_voices.evaluate_audio(
+            wav, sr, metrics, score = voice_evaluation.evaluate_audio(
                 _FakeUpscaler(), spec, np.array([1.0], dtype=np.float32), 24000
             )
         self.assertEqual([event[0] for event in events], ["upscale", "measure", "score"])
@@ -1007,8 +1239,8 @@ class ConfigAndMappingTests(unittest.TestCase):
                 patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
                 patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
                 patch.object(tune_voices, "AudioSRUpscaler", _FakeUpscaler),
-                patch.object(tune_voices, "measure_audio", side_effect=fake_measure),
-                patch.object(tune_voices, "score_candidate", side_effect=fake_score),
+                patch.object(voice_evaluation, "measure_audio", side_effect=fake_measure),
+                patch.object(voice_evaluation, "score_candidate", side_effect=fake_score),
             ):
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = tune_voices.main(
@@ -1135,8 +1367,8 @@ class ConfigAndMappingTests(unittest.TestCase):
                 patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
                 patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
                 patch.object(tune_voices, "AudioSRUpscaler", _FakeUpscaler),
-                patch.object(tune_voices, "measure_audio", side_effect=fake_measure),
-                patch.object(tune_voices, "score_candidate", side_effect=fake_score),
+                patch.object(voice_evaluation, "measure_audio", side_effect=fake_measure),
+                patch.object(voice_evaluation, "score_candidate", side_effect=fake_score),
                 patch.object(
                     tune_voices,
                     "diagnose_audio_aadd",
@@ -1177,8 +1409,8 @@ class ConfigAndMappingTests(unittest.TestCase):
                 patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
                 patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
                 patch.object(tune_voices, "AudioSRUpscaler", _AllMuffledUpscaler),
-                patch.object(tune_voices, "measure_audio", side_effect=fake_measure),
-                patch.object(tune_voices, "score_candidate", side_effect=fake_score),
+                patch.object(voice_evaluation, "measure_audio", side_effect=fake_measure),
+                patch.object(voice_evaluation, "score_candidate", side_effect=fake_score),
                 patch.object(
                     tune_voices,
                     "diagnose_audio_aadd",
@@ -1215,8 +1447,10 @@ class ConfigAndMappingTests(unittest.TestCase):
                 patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
                 patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
                 patch.object(tune_voices, "AudioSRUpscaler", _FakeUpscaler),
-                patch.object(tune_voices, "measure_audio", side_effect=fake_measure_verify_muffled),
-                patch.object(tune_voices, "score_candidate", return_value=1.0),
+                patch.object(
+                    voice_evaluation, "measure_audio", side_effect=fake_measure_verify_muffled
+                ),
+                patch.object(voice_evaluation, "score_candidate", return_value=1.0),
                 patch.object(tune_voices, "DEFAULT_VOICES_DIR", voices_dir),
                 patch.object(
                     tune_voices,
@@ -1267,8 +1501,8 @@ class ConfigAndMappingTests(unittest.TestCase):
                 patch.object(tune_voices.ServerConfig, "load", return_value=cfg),
                 patch.object(tune_voices, "_validate_audiosr_repo", return_value=Path(tmp)),
                 patch.object(tune_voices, "AudioSRUpscaler", _RecordingUpscaler),
-                patch.object(tune_voices, "measure_audio", return_value=good_metrics),
-                patch.object(tune_voices, "score_candidate", return_value=1.0),
+                patch.object(voice_evaluation, "measure_audio", return_value=good_metrics),
+                patch.object(voice_evaluation, "score_candidate", return_value=1.0),
                 patch.object(
                     tune_voices,
                     "diagnose_audio_aadd",
@@ -2658,6 +2892,74 @@ class ReaderAppHelperTests(unittest.TestCase):
             values["cfg_scale_text"] = "bad"
             with self.assertRaisesRegex(ValueError, "cfg_scale_text"):
                 reader_app.build_server_config_data(example, values, voices)
+
+    def test_voice_evaluation_output_path_and_result_formatting(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": "/tmp/cache-test"}):
+            self.assertEqual(
+                reader_app.default_voice_evaluation_output_path("a/b c", "reference"),
+                Path("/tmp/cache-test/irodori-tts-spd/voice-evaluations/a_b_c-reference.wav"),
+            )
+        with self.assertRaisesRegex(ValueError, "evaluation mode"):
+            reader_app.default_voice_evaluation_output_path("girl", "other")
+        with self.assertRaisesRegex(ValueError, "voice name"):
+            reader_app.default_voice_evaluation_output_path("..", "styled")
+
+        metrics = {
+            "dur": 5.8,
+            "yin_f0": 100.0,
+            "cep_f0": 98.0,
+            "iqr_st": 3.8,
+            "periodic": 25.0,
+            "cent": 1500.0,
+            "roll": 2800.0,
+            "e_low": 55.0,
+            "e_mid": 25.0,
+            "e_pres": 18.0,
+            "e_hf": 2.0,
+            "e_air": 0.2,
+            "rms_db": -17.0,
+            "click_rate": 0.0,
+            "spectral_flatness": 0.001,
+            "hf_concentration": 0.65,
+            "hf_stability": 0.76,
+            "presence_db": -8.0,
+            "hf_presence_db": -8.0,
+        }
+        result = voice_evaluation.VoiceEvaluation(
+            mode="styled",
+            metrics=metrics,
+            sample_rate=48000,
+            score=5.2,
+            artifact=0.0,
+            muffle=0.0,
+            aadd_before={"available": True, "detected": {}},
+            aadd_after={"available": False, "error": "missing"},
+            output_wav=Path("/tmp/out.wav"),
+            warnings=["注意"],
+        )
+        text = reader_app.format_voice_evaluation_result(result)
+        self.assertIn("style captionなど適用後:", text)
+        self.assertIn("総合スコア: +5.20", text)
+        self.assertIn("AADD（AudioSR前）: 劣化なし", text)
+        self.assertIn("AADD（AudioSR後）: 利用不可 (missing)", text)
+        self.assertIn("復元音声: /tmp/out.wav", text)
+        self.assertIn("警告: 注意", text)
+        unscored = voice_evaluation.VoiceEvaluation(
+            mode="reference",
+            metrics=metrics,
+            sample_rate=48000,
+            score=None,
+            artifact=0.0,
+            muffle=0.0,
+            aadd_before={"available": True, "detected": {"noise": 1.0}},
+            aadd_after={"available": True, "detected": {}},
+        )
+        text = reader_app.format_voice_evaluation_result(unscored)
+        self.assertIn("参照音源:", text)
+        self.assertIn("総合スコア: プリセット定義のない音源名のためなし", text)
+        self.assertIn("AADD（AudioSR前）: 劣化を検出 (noise)", text)
 
     def test_reader_state_path_respects_environment(self) -> None:
         from speech_dispatcher import app as reader_app

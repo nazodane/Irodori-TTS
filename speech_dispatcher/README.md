@@ -13,6 +13,7 @@ Speech Dispatcher (`sd_generic`) から Irodori-TTS v5 を使うための常駐�
 - `irodori-tts-spd.service`: `systemd --user` 用ユニットファイル。
 - `install.sh`: `~/.config/speech-dispatcher/modules/` と `~/.config/irodori-tts-spd/` に設定を配置するスクリプト（`--uninstall` / `--purge` で削除も可能）。
 - `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。候補と検証音声は音響評価の前に `KG.versatile_audio_super_resolution` の AudioSR で 48 kHz へ超解像度化します。`--list-presets` で利用可能なプリセットを一覧表示できます。
+- `voice_evaluation.py`: `tune_voices.py` と GTK4 リーダーの音源評価で共有する音響指標・スコア・アーティファクト/こもり診断・AudioSR 復元・AADD 診断の処理。重い依存は評価実行時に遅延読み込みします。
 
 ## セットアップ
 
@@ -177,7 +178,7 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 
 右側パネル上部の「セットアップ」では、「インストール」（`install.sh --systemd`）、「標準設定へ戻す」（`install.sh --systemd --reset`）、「アンインストール」（`install.sh --uninstall`）を実行できます。いずれもバックグラウンドで実行し、完了後に `systemctl --user daemon-reload` でユニットを再読み込みしてサービス状態を更新します。「標準設定へ戻す」は `config.json` と参照 WAV を同梱の標準設定に戻しますが、リーダーの保存設定（`reader-state.json`）は保持します。
 
-右側パネルの「Irodori-TTS サーバー設定（音源含む）」では、`config.json` の基本設定と音源プロファイルを読み込んで編集し、保存できます。基本設定ではチェックポイント種別とパス、コーデック、推論デバイス・精度、サンプリング/ガイダンス設定、CUDA Graph やウォームアップなどを変更できます。音源プロファイルでは音源の追加・削除と、`ref_wav` / `voice_caption` / `style_caption` / `text_prefix` / `text_suffix` / `duration_scale` / `seed` の編集ができます。保存時は `config.py` の厳密な検証を通し、不正なキー・型・値や `ref_wav` と `voice_caption` の併用はエラーとして表示してファイルを書き換えません。保存した内容は次回の Irodori-TTS デーモン再起動時に反映されます。
+右側パネルの「Irodori-TTS サーバー設定（音源含む）」では、`config.json` の基本設定と音源プロファイルを読み込んで編集し、保存できます。基本設定ではチェックポイント種別とパス、コーデック、推論デバイス・精度、サンプリング/ガイダンス設定、CUDA Graph やウォームアップなどを変更できます。音源プロファイルでは音源の追加・削除と、`ref_wav` / `voice_caption` / `style_caption` / `text_prefix` / `text_suffix` / `duration_scale` / `seed` の編集ができます。編集中のフォームから「参照音源を評価」と「style captionなど適用後を評価」を個別に実行できます。参照音源の評価は設定中の `ref_wav` を AudioSR で復元してから、適用後の評価は現在の音源・`style_caption`・`text_prefix` / `text_suffix`・サーバー基本設定で短い文章を合成してから、それぞれ音響指標・総合スコア（音源名がプリセットと一致する場合）・アーティファクト/こもり・AudioSR 前後の AADD 診断を表示します。評価はバックグラウンドで実行され、復元 WAV は `~/.cache/irodori-tts-spd/voice-evaluations/`（`XDG_CACHE_HOME` があればその配下）に保存されるので試聴できます。保存時は `config.py` の厳密な検証を通し、不正なキー・型・値や `ref_wav` と `voice_caption` の併用はエラーとして表示してファイルを書き換えません。保存した内容は次回の Irodori-TTS デーモン再起動時に反映されます。
 
 その下の「サービス管理」では、`speech-dispatcher.service` と `irodori-tts-spd.service` の状態（稼働中・停止・失敗・未インストールなど）を確認し、開始・停止・再起動できます。Irodori-TTS デーモンには「自動起動を有効化」「自動起動を無効化」ボタンもあり、`systemctl --user enable/disable irodori-tts-spd.service` を実行します。操作は `systemctl --user` で行い、Speech Dispatcher の停止時はソケット経由の自動再起動を防ぐため `speech-dispatcher.socket` も停止します。Speech Dispatcher を開始・再起動した後は、起動完了を待ってアプリがバックグラウンドで自動再接続します（サービス経由の再接続ではクライアントライブラリの自動起動を使わず、起動直後の接続失敗も数秒間再試行します）。`irodori-tts-spd.service` は `install.sh --systemd` で配置したユニットが対象で、未配置の場合は「未インストール」と表示されます。systemd のユーザーインスタンスに接続できない環境では状態取得エラーを表示します。
 
