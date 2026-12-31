@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -663,6 +665,400 @@ def format_voice_evaluation_result(result: Any) -> str:
     return "\n".join(lines)
 
 
+TAG_CATALOG_PATH = Path(__file__).resolve().parent / "tags.csv"
+SCOPED_TAGS = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful")
+SCOPED_TAG_JAPANESE = {
+    "whisper": "ささやき声",
+    "emphasis": "強調",
+    "soft": "柔らかな声",
+    "fast": "速い話速",
+    "slow": "遅い話速",
+    "stress": "強勢",
+    "forceful": "力強い声",
+}
+TAG_CATALOG_COLUMNS = ("tag", "tier", "ja")
+
+
+@dataclass(frozen=True)
+class TagEntry:
+    """One row of the bundled Japanese tag catalog."""
+
+    tag: str
+    tier: int
+    japanese: str
+
+
+@dataclass(frozen=True)
+class ScopedTagSuggestion:
+    """One scoped tag candidate for completion."""
+
+    name: str
+    japanese: str
+
+
+@dataclass(frozen=True)
+class TagCompletionContext:
+    """Describe the tag fragment being edited at the cursor."""
+
+    kind: str  # "bracket", "scoped_open" or "scoped_close"
+    query: str
+    replace_start: int
+    replace_end: int
+    has_closing: bool = False
+
+
+@dataclass(frozen=True)
+class TagCompletionResult:
+    """Text and cursor position after accepting one completion."""
+
+    text: str
+    cursor: int
+
+
+def load_tag_catalog(path: Path | str | None = None) -> tuple[TagEntry, ...]:
+    """Load and strictly validate the bundled tag CSV.
+
+    A malformed catalog must stop startup instead of silently offering incomplete or
+    mistranslated suggestions.
+    """
+    catalog_path = Path(path) if path is not None else TAG_CATALOG_PATH
+    try:
+        with catalog_path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"タグ一覧ファイルが見つかりません: {catalog_path}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"タグ一覧ファイルを読み込めません ({catalog_path}): {exc}") from exc
+    if not rows:
+        raise ValueError(f"タグ一覧ファイルが空です: {catalog_path}")
+    header = tuple(rows[0])
+    if header != TAG_CATALOG_COLUMNS:
+        raise ValueError(
+            f"タグ一覧のヘッダーが不正です ({catalog_path}): {header!r} "
+            f"（期待値: {TAG_CATALOG_COLUMNS!r}）"
+        )
+    entries: list[TagEntry] = []
+    seen: set[str] = set()
+    for line_number, row in enumerate(rows[1:], start=2):
+        if len(row) != len(TAG_CATALOG_COLUMNS):
+            raise ValueError(f"タグ一覧 {catalog_path}:{line_number} の列数が不正です: {len(row)}")
+        tag = row[0].strip()
+        tier_text = row[1].strip()
+        japanese = row[2].strip()
+        if not tag:
+            raise ValueError(f"タグ一覧 {catalog_path}:{line_number} のタグが空です")
+        if not japanese:
+            raise ValueError(f"タグ一覧 {catalog_path}:{line_number} の日本語訳が空です: {tag!r}")
+        if tier_text not in {"1", "2", "3"}:
+            raise ValueError(
+                f"タグ一覧 {catalog_path}:{line_number} の tier が不正です: {tier_text!r}"
+            )
+        key = tag.casefold()
+        if key in seen:
+            raise ValueError(
+                f"タグ一覧 {catalog_path}:{line_number} に重複したタグがあります: {tag!r}"
+            )
+        seen.add(key)
+        entries.append(TagEntry(tag=tag, tier=int(tier_text), japanese=japanese))
+    return tuple(entries)
+
+
+def _tag_entry_rank(entry: TagEntry, query: str) -> int | None:
+    if not query:
+        return 0
+    en = entry.tag.casefold()
+    ja = entry.japanese.casefold()
+    tokens = query.split()
+    if not all(token in en or token in ja for token in tokens):
+        return None
+    if en == query:
+        return 0
+    if ja == query:
+        return 1
+    if en.startswith(query):
+        return 2
+    if ja.startswith(query):
+        return 3
+    words = re.findall(r"[a-z0-9]+", en)
+    if any(word.startswith(query) for word in words):
+        return 4
+    if query in en:
+        return 5
+    return 6
+
+
+def search_tag_catalog(
+    catalog: Sequence[TagEntry], query: str, *, limit: int = 50
+) -> list[TagEntry]:
+    """Return tags matching English or Japanese text, best and most frequent first."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
+    normalized = query.strip().casefold()
+    ranked: list[tuple[tuple[int, int, int, str], TagEntry]] = []
+    for entry in catalog:
+        rank = _tag_entry_rank(entry, normalized)
+        if rank is None:
+            continue
+        sort_key = (rank, entry.tier, len(entry.tag), entry.tag.casefold())
+        ranked.append((sort_key, entry))
+    ranked.sort(key=lambda item: item[0])
+    return [entry for _key, entry in ranked[:limit]]
+
+
+def search_scoped_tags(query: str, *, limit: int = 20) -> list[ScopedTagSuggestion]:
+    """Return scoped tags matching the typed tag name."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
+    normalized = query.strip().casefold()
+    matches: list[tuple[int, int, str]] = []
+    for index, name in enumerate(SCOPED_TAGS):
+        if not normalized or name == normalized:
+            rank = 0 if normalized else 1
+        elif name.startswith(normalized):
+            rank = 2
+        elif normalized in name:
+            rank = 3
+        else:
+            continue
+        matches.append((rank, index, name))
+    matches.sort()
+    return [
+        ScopedTagSuggestion(name=name, japanese=SCOPED_TAG_JAPANESE[name])
+        for _rank, _index, name in matches[:limit]
+    ]
+
+
+def extract_tag_completion_context(text: str, cursor: int) -> TagCompletionContext | None:
+    """Find an active bracketed or scoped tag fragment at ``cursor``."""
+    if not isinstance(cursor, int) or isinstance(cursor, bool) or not 0 <= cursor <= len(text):
+        raise ValueError(f"cursor must be within 0..{len(text)}, got {cursor!r}")
+    open_bracket = text.rfind("[", 0, cursor)
+    close_before = text.rfind("]", 0, cursor)
+    if open_bracket > close_before:
+        segment_start = max(text.rfind(",", open_bracket + 1, cursor), open_bracket) + 1
+        query_start = segment_start
+        while query_start < cursor and text[query_start].isspace():
+            query_start += 1
+        close_after = text.find("]", cursor)
+        next_open = text.find("[", cursor)
+        has_closing = close_after != -1 and (next_open == -1 or close_after < next_open)
+        return TagCompletionContext(
+            kind="bracket",
+            query=text[query_start:cursor],
+            replace_start=query_start,
+            replace_end=cursor,
+            has_closing=has_closing,
+        )
+    open_angle = text.rfind("<", 0, cursor)
+    close_before_angle = text.rfind(">", 0, cursor)
+    if open_angle > close_before_angle:
+        fragment = text[open_angle + 1 : cursor]
+        kind = "scoped_open"
+        if fragment.startswith("/"):
+            kind = "scoped_close"
+            fragment = fragment[1:]
+        if not re.fullmatch(r"[A-Za-z-]*", fragment):
+            return None
+        return TagCompletionContext(
+            kind=kind,
+            query=fragment.casefold(),
+            replace_start=open_angle,
+            replace_end=cursor,
+        )
+    return None
+
+
+def apply_tag_completion(
+    text: str, cursor: int, replacement: str, context: TagCompletionContext
+) -> TagCompletionResult:
+    """Replace the active tag fragment and add a missing closing delimiter/tag."""
+    if context.kind == "bracket":
+        tag = replacement.strip()
+        if not tag:
+            raise ValueError("replacement tag must not be empty")
+        before = text[: context.replace_start]
+        after = text[context.replace_end :]
+        if context.has_closing:
+            new_text = before + tag + after
+        else:
+            new_text = before + tag + "]" + after
+        return TagCompletionResult(text=new_text, cursor=context.replace_start + len(tag))
+    name = replacement.strip()
+    if name not in SCOPED_TAGS:
+        raise ValueError(f"unknown scoped tag: {replacement!r}")
+    before = text[: context.replace_start]
+    after = text[context.replace_end :]
+    if context.kind == "scoped_close":
+        inserted = f"</{name}>"
+        return TagCompletionResult(
+            text=before + inserted + after,
+            cursor=context.replace_start + len(inserted),
+        )
+    if context.kind != "scoped_open":
+        raise ValueError(f"unknown completion context kind: {context.kind!r}")
+    opening = f"<{name}>"
+    new_text = before + opening + after
+    if f"</{name}>" not in new_text.casefold():
+        new_text += f"</{name}>"
+    return TagCompletionResult(text=new_text, cursor=context.replace_start + len(opening))
+
+
+class TagAutocomplete:
+    """Attach a keyboard-driven tag suggestion popover to one GTK entry."""
+
+    def __init__(self, entry: Any, catalog: Sequence[TagEntry]) -> None:
+        self.entry = entry
+        self.catalog = catalog
+        self._applying = False
+        self._context: TagCompletionContext | None = None
+        self._suggestions: list[tuple[str, str, str]] = []
+        self.popover = Gtk.Popover()
+        self.popover.set_parent(entry)
+        self.popover.set_has_arrow(False)
+        self.popover.set_autohide(False)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self._on_row_activated)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(120)
+        scroll.set_max_content_height(280)
+        scroll.set_size_request(480, -1)
+        scroll.set_child(self.listbox)
+        self.popover.set_child(scroll)
+        key_controller = Gtk.EventControllerKey()
+        key_controller.connect("key-pressed", self._on_key_pressed)
+        entry.add_controller(key_controller)
+        entry.connect("changed", self._on_entry_changed)
+        entry.connect("notify::cursor-position", self._on_cursor_moved)
+        entry.connect("notify::has-focus", self._on_focus_changed)
+
+    def _on_entry_changed(self, _entry: Any) -> None:
+        if not self._applying:
+            self._update_suggestions()
+
+    def _on_cursor_moved(self, _entry: Any, _param: Any) -> None:
+        if not self._applying:
+            self._update_suggestions()
+
+    def _on_focus_changed(self, entry: Any, _param: Any) -> None:
+        if entry.has_focus() and not self._applying:
+            self._update_suggestions()
+
+    def _update_suggestions(self) -> None:
+        if not self.entry.has_focus():
+            return
+        text = self.entry.get_text()
+        cursor = self.entry.get_position()
+        context = extract_tag_completion_context(text, cursor)
+        if context is None or cursor != context.replace_end:
+            self._hide()
+            return
+        suggestions: list[tuple[str, str, str]] = []
+        if context.kind == "bracket":
+            for entry in search_tag_catalog(self.catalog, context.query):
+                suggestions.append(("bracket", entry.tag, entry.japanese))
+        else:
+            for scoped in search_scoped_tags(context.query):
+                suggestions.append((context.kind, scoped.name, scoped.japanese))
+        if not suggestions:
+            self._hide()
+            return
+        self._context = context
+        self._suggestions = suggestions
+        self._rebuild_rows()
+        if not self.popover.get_visible():
+            self.popover.popup()
+
+    def _rebuild_rows(self) -> None:
+        child = self.listbox.get_first_child()
+        while child is not None:
+            next_child = child.get_next_sibling()
+            self.listbox.remove(child)
+            child = next_child
+        for index, (kind, value, japanese) in enumerate(self._suggestions):
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.set_margin_top(4)
+            box.set_margin_bottom(4)
+            box.set_margin_start(8)
+            box.set_margin_end(8)
+            if kind == "bracket":
+                primary = f"[{value}]"
+            elif kind == "scoped_close":
+                primary = f"</{value}>"
+            else:
+                primary = f"<{value}>"
+            label_en = Gtk.Label(label=primary, xalign=0)
+            label_ja = Gtk.Label(label=japanese, xalign=0)
+            label_ja.add_css_class("dim-label")
+            label_ja.set_hexpand(True)
+            box.append(label_en)
+            box.append(label_ja)
+            row.set_child(box)
+            row.autocomplete_index = index  # type: ignore[attr-defined]
+            self.listbox.append(row)
+        first = self.listbox.get_row_at_index(0)
+        if first is not None:
+            self.listbox.select_row(first)
+
+    def _move_selection(self, delta: int) -> None:
+        count = len(self._suggestions)
+        if count == 0:
+            return
+        row = self.listbox.get_selected_row()
+        index = row.get_index() if row is not None else -1
+        self.listbox.select_row(self.listbox.get_row_at_index((index + delta) % count))
+
+    def _on_key_pressed(self, _controller: Any, keyval: int, _keycode: int, _state: Any) -> bool:
+        if not self.popover.get_visible():
+            return False
+        if keyval == Gdk.KEY_Down:
+            self._move_selection(1)
+            return True
+        if keyval == Gdk.KEY_Up:
+            self._move_selection(-1)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Tab):
+            self._accept_selected()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self._hide()
+            return True
+        return False
+
+    def _on_row_activated(self, _listbox: Any, row: Any) -> None:
+        index = getattr(row, "autocomplete_index", row.get_index())
+        self._accept(index)
+
+    def _accept_selected(self) -> None:
+        row = self.listbox.get_selected_row()
+        if row is None:
+            return
+        self._accept(getattr(row, "autocomplete_index", row.get_index()))
+
+    def _accept(self, index: int) -> None:
+        if self._context is None or not 0 <= index < len(self._suggestions):
+            return
+        _kind, value, _japanese = self._suggestions[index]
+        result = apply_tag_completion(
+            self.entry.get_text(), self.entry.get_position(), value, self._context
+        )
+        self._applying = True
+        try:
+            self.entry.set_text(result.text)
+            self.entry.set_position(result.cursor)
+        finally:
+            self._applying = False
+        self._hide()
+
+    def _hide(self) -> None:
+        self._context = None
+        self._suggestions = []
+        if self.popover.get_visible():
+            self.popover.popdown()
+
+
 @dataclass(frozen=True)
 class ManagedService:
     """A systemd --user service exposed in the reader window."""
@@ -1212,6 +1608,8 @@ class ReaderWindow(_WindowBase):
         self._server_config_loading = False
         self._server_config_loaded = False
         self._server_config_eval_busy = False
+        self._tag_catalog: tuple[TagEntry, ...] | None = None
+        self._tag_autocompletes: list[TagAutocomplete] = []
 
         window_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         window_box.set_margin_top(18)
@@ -1451,7 +1849,14 @@ class ReaderWindow(_WindowBase):
         entry.set_hexpand(True)
         parent.append(entry)
         self._server_config_widgets[key] = entry
+        if key in {"warmup_text", "voice_text_prefix"}:
+            self._install_tag_autocomplete(entry)
         return entry
+
+    def _install_tag_autocomplete(self, entry: Any) -> None:
+        if self._tag_catalog is None:
+            self._tag_catalog = load_tag_catalog()
+        self._tag_autocompletes.append(TagAutocomplete(entry, self._tag_catalog))
 
     def _append_config_dropdown(self, parent: Any, key: str, title: str, labels: list[str]) -> Any:
         label = Gtk.Label(label=title, xalign=0)

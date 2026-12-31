@@ -2049,6 +2049,163 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertEqual(reader_app.punctuation_index("none"), 4)
         self.assertEqual(reader_app.punctuation_index("unknown"), 0)
 
+    def test_tag_catalog_bundles_source_tags_with_japanese(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        catalog = reader_app.load_tag_catalog()
+        self.assertEqual(len(catalog), 17425)
+        self.assertEqual({entry.tier for entry in catalog}, {1, 2, 3})
+        with (REPO_ROOT / "docs" / "tags.csv").open(encoding="utf-8", newline="") as handle:
+            source_rows = list(__import__("csv").DictReader(handle))
+        self.assertEqual([entry.tag for entry in catalog], [row["tag"] for row in source_rows])
+        self.assertTrue(all(entry.japanese for entry in catalog))
+        self.assertFalse(
+            any(re.search(r"[A-Za-z]", entry.japanese) for entry in catalog),
+            "every bundled tag must have a Japanese gloss",
+        )
+
+    def test_tag_catalog_loader_rejects_malformed_files(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        cases = {
+            "bad header": "name,tier,ja\na,1,あ\n",
+            "empty japanese": "tag,tier,ja\na,1,\n",
+            "bad tier": "tag,tier,ja\na,4,あ\n",
+            "duplicate tag": "tag,tier,ja\na,1,あ\na,2,い\n",
+            "wrong columns": "tag,tier,ja\na,1\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in cases.items():
+                with self.subTest(name=name):
+                    path = Path(tmp) / f"{name.replace(' ', '_')}.csv"
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        reader_app.load_tag_catalog(path)
+            with self.assertRaises(FileNotFoundError):
+                reader_app.load_tag_catalog(Path(tmp) / "missing.csv")
+
+    def test_tag_completion_context_detection(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        context = reader_app.extract_tag_completion_context("[cheerful, smi", 14)
+        self.assertIsNotNone(context)
+        assert context is not None
+        self.assertEqual(context.kind, "bracket")
+        self.assertEqual(context.query, "smi")
+        self.assertEqual((context.replace_start, context.replace_end), (11, 14))
+        self.assertFalse(context.has_closing)
+
+        context = reader_app.extract_tag_completion_context("[cheerful, smi]", 14)
+        assert context is not None
+        self.assertEqual(context.kind, "bracket")
+        self.assertEqual(context.query, "smi")
+        self.assertTrue(context.has_closing)
+
+        context = reader_app.extract_tag_completion_context("[", 1)
+        assert context is not None
+        self.assertEqual((context.kind, context.query), ("bracket", ""))
+
+        context = reader_app.extract_tag_completion_context("<sof", 4)
+        assert context is not None
+        self.assertEqual((context.kind, context.query), ("scoped_open", "sof"))
+
+        context = reader_app.extract_tag_completion_context("</sof", 5)
+        assert context is not None
+        self.assertEqual((context.kind, context.query), ("scoped_close", "sof"))
+
+        self.assertIsNone(reader_app.extract_tag_completion_context("[cheerful]", 10))
+        self.assertIsNone(reader_app.extract_tag_completion_context("<soft>本文", 8))
+        self.assertIsNone(reader_app.extract_tag_completion_context("こんにちは", 5))
+        with self.assertRaises(ValueError):
+            reader_app.extract_tag_completion_context("abc", 4)
+
+    def test_tag_catalog_search_supports_english_and_japanese(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        catalog = (
+            reader_app.TagEntry("cheerful", 1, "明るい"),
+            reader_app.TagEntry("cheerful smile", 3, "明るい微笑み"),
+            reader_app.TagEntry("smiling tone", 1, "微笑みの声色"),
+            reader_app.TagEntry("breathy", 1, "息混じりの"),
+        )
+        self.assertEqual(
+            [entry.tag for entry in reader_app.search_tag_catalog(catalog, "cheer")],
+            ["cheerful", "cheerful smile"],
+        )
+        self.assertEqual(
+            [entry.tag for entry in reader_app.search_tag_catalog(catalog, "明る")],
+            ["cheerful", "cheerful smile"],
+        )
+        self.assertEqual(
+            [entry.tag for entry in reader_app.search_tag_catalog(catalog, "息")],
+            ["breathy"],
+        )
+        self.assertEqual(
+            [entry.tag for entry in reader_app.search_tag_catalog(catalog, "smile")],
+            ["cheerful smile"],
+        )
+        self.assertEqual(len(reader_app.search_tag_catalog(catalog, "", limit=2)), 2)
+        with self.assertRaises(ValueError):
+            reader_app.search_tag_catalog(catalog, "x", limit=0)
+
+        self.assertEqual(
+            [suggestion.name for suggestion in reader_app.search_scoped_tags("so")],
+            ["soft"],
+        )
+        self.assertEqual(len(reader_app.search_scoped_tags("")), 7)
+        self.assertEqual(reader_app.search_scoped_tags("unknown"), [])
+
+    def test_apply_tag_completion_closes_brackets_and_scopes(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        text = "[cheerful, smi"
+        context = reader_app.extract_tag_completion_context(text, len(text))
+        assert context is not None
+        result = reader_app.apply_tag_completion(text, len(text), "smiling tone", context)
+        self.assertEqual(result.text, "[cheerful, smiling tone]")
+        self.assertEqual(result.cursor, result.text.index("]"))
+
+        text = "[cheerful, smi]"
+        context = reader_app.extract_tag_completion_context(text, len(text) - 1)
+        assert context is not None
+        result = reader_app.apply_tag_completion(text, len(text) - 1, "smiling tone", context)
+        self.assertEqual(result.text, "[cheerful, smiling tone]")
+        self.assertEqual(result.cursor, result.text.index("]"))
+
+        text = "<sof"
+        context = reader_app.extract_tag_completion_context(text, len(text))
+        assert context is not None
+        result = reader_app.apply_tag_completion(text, len(text), "soft", context)
+        self.assertEqual(result.text, "<soft></soft>")
+        self.assertEqual(result.cursor, len("<soft>"))
+
+        text = "<softext"
+        context = reader_app.extract_tag_completion_context(text, 4)
+        assert context is not None
+        result = reader_app.apply_tag_completion(text, 4, "soft", context)
+        self.assertEqual(result.text, "<soft>text</soft>")
+        self.assertEqual(result.cursor, len("<soft>"))
+
+        text = "<softext</soft>"
+        context = reader_app.extract_tag_completion_context(text, 4)
+        assert context is not None
+        result = reader_app.apply_tag_completion(text, 4, "soft", context)
+        self.assertEqual(result.text, "<soft>text</soft>")
+        self.assertEqual(result.cursor, len("<soft>"))
+
+        text = "</sof"
+        context = reader_app.extract_tag_completion_context(text, len(text))
+        assert context is not None
+        result = reader_app.apply_tag_completion(text, len(text), "soft", context)
+        self.assertEqual(result.text, "</soft>")
+        self.assertEqual(result.cursor, len("</soft>"))
+
+        with self.assertRaises(ValueError):
+            reader_app.apply_tag_completion("</sof", 5, "bogus", context)
+        bracket_context = reader_app.TagCompletionContext("bracket", "", 0, 0)
+        with self.assertRaises(ValueError):
+            reader_app.apply_tag_completion("[", 1, " ", bracket_context)
+
     def test_list_example_texts_filters_and_sorts_txt_files(self) -> None:
         from speech_dispatcher import app as reader_app
 
