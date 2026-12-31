@@ -1332,7 +1332,7 @@ class ReaderWindow(_WindowBase):
         return str(buffer.get_text(start, end, False))
 
     def _build_server_config_controls(self, container: Any) -> None:
-        expander = Gtk.Expander(label="Irodori-TTS サーバー設定（音源）")
+        expander = Gtk.Expander(label="Irodori-TTS サーバー設定（音源含む）")
         expander.set_expanded(False)
         container.append(expander)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
