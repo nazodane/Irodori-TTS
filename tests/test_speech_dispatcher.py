@@ -1910,6 +1910,7 @@ class ReaderAppHelperTests(unittest.TestCase):
 
         parser = reader_app.build_parser()
         args = parser.parse_args([])
+        self.assertIsNone(args.server_config)
         self.assertIsNone(args.address)
         self.assertIsNone(args.autospawn)
         self.assertEqual(args.client_name, reader_app.DEFAULT_CLIENT_NAME)
@@ -1957,6 +1958,8 @@ class ReaderAppHelperTests(unittest.TestCase):
             with self.subTest(bad_args=bad_args):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     parser.parse_args(bad_args)
+        parsed = parser.parse_args(["--server-config", "server.json"])
+        self.assertEqual(parsed.server_config, Path("server.json"))
         parsed = parser.parse_args(["--state-file", "reader.json"])
         self.assertEqual(parsed.state_file, Path("reader.json"))
         self.assertFalse(parsed.no_state)
@@ -2548,6 +2551,113 @@ class ReaderAppHelperTests(unittest.TestCase):
             [{"force": True, "autospawn": False, "retry_seconds": 5.0}],
         )
         self.assertEqual(statuses, [])
+
+    def test_server_config_editor_roundtrip_and_validation(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        example = json.loads(
+            (REPO_ROOT / "speech_dispatcher" / "config.example.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            reader_app.save_server_config_data(path, example)
+            self.assertEqual(reader_app.load_server_config_data(path), example)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), example)
+
+            before = path.read_text(encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unknown key"):
+                reader_app.save_server_config_data(path, {**example, "unexpected": 1})
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+            with self.assertRaisesRegex(FileNotFoundError, "見つかりません"):
+                reader_app.load_server_config_data(Path(tmp) / "missing.json")
+            path.write_text("not json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JSON"):
+                reader_app.load_server_config_data(path)
+
+    def test_server_config_editor_form_helpers(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        example = json.loads(
+            (REPO_ROOT / "speech_dispatcher" / "config.example.json").read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            values = reader_app.server_config_form_values(example, path)
+            voices = reader_app.server_config_voice_data(example)
+            self.assertEqual(values["checkpoint_mode"], "hf")
+            self.assertEqual(values["checkpoint"], example["hf_checkpoint"])
+            self.assertEqual(voices["girl"]["ref_wav"], "voices/girl.wav")
+
+            voice = reader_app.build_voice_profile_data(
+                "girl",
+                ref_wav="",
+                voice_caption="A clear voice.",
+                style_caption="A lively delivery.",
+                text_prefix="[cheerful]",
+                text_suffix="",
+                duration_scale="0.95",
+                seed="42",
+            )
+            self.assertEqual(voice["voice_caption"], "A clear voice.")
+            self.assertNotIn("ref_wav", voice)
+            self.assertEqual(voice["seed"], 42)
+            with self.assertRaisesRegex(ValueError, "cannot set both"):
+                reader_app.build_voice_profile_data(
+                    "girl",
+                    ref_wav="voices/girl.wav",
+                    voice_caption="A clear voice.",
+                    style_caption="",
+                    text_prefix="",
+                    text_suffix="",
+                    duration_scale="1.0",
+                    seed="",
+                )
+            with self.assertRaisesRegex(ValueError, "duration_scale"):
+                reader_app.build_voice_profile_data(
+                    "girl",
+                    ref_wav="voices/girl.wav",
+                    voice_caption="",
+                    style_caption="",
+                    text_prefix="",
+                    text_suffix="",
+                    duration_scale="0",
+                    seed="",
+                )
+            with self.assertRaisesRegex(ValueError, "整数"):
+                reader_app.build_voice_profile_data(
+                    "girl",
+                    ref_wav="voices/girl.wav",
+                    voice_caption="",
+                    style_caption="",
+                    text_prefix="",
+                    text_suffix="",
+                    duration_scale="1.0",
+                    seed="abc",
+                )
+
+            values.update(
+                {
+                    "checkpoint_mode": "local",
+                    "checkpoint": "/tmp/model.pt",
+                    "cfg_scale_text": "3.5",
+                    "num_steps": "",
+                }
+            )
+            merged = reader_app.build_server_config_data(example, values, voices)
+            self.assertIsNone(merged["hf_checkpoint"])
+            self.assertEqual(merged["checkpoint"], "/tmp/model.pt")
+            self.assertEqual(merged["cfg_scale_text"], 3.5)
+            self.assertIsNone(merged["num_steps"])
+            self.assertIn("girl", merged["voices"])
+            reader_app.save_server_config_data(path, merged)
+            loaded = ServerConfig.load(path)
+            self.assertEqual(loaded.checkpoint, "/tmp/model.pt")
+            self.assertEqual(loaded.cfg_scale_text, 3.5)
+
+            values["cfg_scale_text"] = "bad"
+            with self.assertRaisesRegex(ValueError, "cfg_scale_text"):
+                reader_app.build_server_config_data(example, values, voices)
 
     def test_reader_state_path_respects_environment(self) -> None:
         from speech_dispatcher import app as reader_app

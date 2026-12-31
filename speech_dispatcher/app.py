@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import os
 import subprocess
@@ -20,6 +21,19 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+# Allow running directly as `python3 speech_dispatcher/app.py` from any cwd.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from speech_dispatcher.config import (  # noqa: E402
+    DEFAULT_CODEC_REPO,
+    DEFAULT_VOICE_NAME,
+    ServerConfig,
+    VoiceProfile,
+    default_config_path,
+)
 
 try:
     import gi
@@ -68,6 +82,13 @@ READER_STATE_KEYS = frozenset(
         "ssml",
     }
 )
+
+SERVER_CONFIG_CHECKPOINT_MODES: tuple[tuple[str, str], ...] = (
+    ("hf", "Hugging Face"),
+    ("local", "ローカルファイル"),
+)
+SERVER_CONFIG_T_SCHEDULE_MODES = ("nonuniform", "linear", "sway")
+SERVER_CONFIG_GUIDANCE_MODES = ("independent", "alternating")
 
 LANGUAGE_NAMES = {
     "ja": "日本語",
@@ -287,6 +308,207 @@ def save_reader_state(path: Path | str, state: dict[str, Any]) -> None:
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
+
+
+def validate_server_config_data(data: Any, path: Path | str) -> ServerConfig:
+    """Validate an Irodori-TTS server config document against the strict config schema."""
+    cfg_path = Path(path).expanduser()
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"サーバー設定 {cfg_path} は JSON オブジェクトである必要があります"
+            f"（{type(data).__name__} が指定されています）。"
+        )
+    return ServerConfig.from_dict(data, base_dir=cfg_path.resolve().parent)
+
+
+def load_server_config_data(path: Path | str) -> dict[str, Any]:
+    """Load and validate one Irodori-TTS server config document without resolving its paths."""
+    cfg_path = Path(path).expanduser()
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"サーバー設定ファイルが見つかりません: {cfg_path}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"サーバー設定ファイルを読み込めません ({cfg_path}): {exc}") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"サーバー設定ファイルが JSON として不正です ({cfg_path}): {exc}") from exc
+    validate_server_config_data(data, cfg_path)
+    return data
+
+
+def save_server_config_data(path: Path | str, data: dict[str, Any]) -> None:
+    """Validate and atomically write one Irodori-TTS server config document."""
+    cfg_path = Path(path).expanduser()
+    validate_server_config_data(data, cfg_path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(cfg_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def server_config_form_values(data: dict[str, Any], path: Path | str) -> dict[str, Any]:
+    """Return form defaults for the global server settings in a validated config document."""
+    cfg = validate_server_config_data(data, path)
+    checkpoint = cfg.checkpoint if cfg.checkpoint is not None else cfg.hf_checkpoint
+    return {
+        "checkpoint_mode": "local" if cfg.checkpoint is not None else "hf",
+        "checkpoint": "" if checkpoint is None else str(checkpoint),
+        "codec_repo": cfg.codec_repo,
+        "model_device": cfg.model_device or "",
+        "codec_device": cfg.codec_device or "",
+        "model_precision": cfg.model_precision or "",
+        "codec_precision": cfg.codec_precision or "",
+        "low_vram": cfg.low_vram,
+        "pin_memory": cfg.pin_memory,
+        "t_schedule_mode": cfg.t_schedule_mode,
+        "num_steps": "" if cfg.num_steps is None else str(cfg.num_steps),
+        "cfg_guidance_mode": cfg.cfg_guidance_mode,
+        "cfg_scale_text": str(cfg.cfg_scale_text),
+        "cfg_scale_speaker": str(cfg.cfg_scale_speaker),
+        "cfg_scale_voice": str(cfg.cfg_scale_voice),
+        "cfg_scale_style": str(cfg.cfg_scale_style),
+        "rf_cuda_graph": cfg.rf_cuda_graph,
+        "mf_cuda_graph": cfg.mf_cuda_graph,
+        "trim_tail": cfg.trim_tail,
+        "warmup": cfg.warmup,
+        "warmup_text": cfg.warmup_text,
+    }
+
+
+def voice_profile_to_data(profile: VoiceProfile) -> dict[str, Any]:
+    """Serialize one voice profile, omitting fields that equal their defaults."""
+    data: dict[str, Any] = {}
+    if profile.voice_caption is not None:
+        data["voice_caption"] = profile.voice_caption
+    if profile.ref_wav is not None:
+        data["ref_wav"] = profile.ref_wav
+    if profile.style_caption is not None:
+        data["style_caption"] = profile.style_caption
+    if profile.text_prefix:
+        data["text_prefix"] = profile.text_prefix
+    if profile.text_suffix:
+        data["text_suffix"] = profile.text_suffix
+    if profile.duration_scale != 1.0:
+        data["duration_scale"] = profile.duration_scale
+    if profile.seed is not None:
+        data["seed"] = profile.seed
+    return data
+
+
+def server_config_voice_data(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return editable raw voice profiles from a validated config document."""
+    raw_voices = data.get("voices")
+    if raw_voices is None:
+        default_cfg = ServerConfig.from_dict({})
+        return {DEFAULT_VOICE_NAME: voice_profile_to_data(default_cfg.voices[DEFAULT_VOICE_NAME])}
+    return {str(name): dict(profile) for name, profile in raw_voices.items()}
+
+
+def parse_optional_int_text(value: str, label: str) -> int | None:
+    """Parse an optional integer text field, returning None for an empty field."""
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} は整数で入力してください: {value!r}") from exc
+
+
+def parse_float_text(value: str, label: str) -> float:
+    """Parse a required floating point text field with a field-specific error."""
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{label} を入力してください。")
+    try:
+        return float(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} は数値で入力してください: {value!r}") from exc
+
+
+def build_voice_profile_data(
+    name: str,
+    *,
+    ref_wav: str,
+    voice_caption: str,
+    style_caption: str,
+    text_prefix: str,
+    text_suffix: str,
+    duration_scale: str,
+    seed: str,
+) -> dict[str, Any]:
+    """Build and validate one voice profile dictionary from text form fields."""
+    voice_name = name.strip()
+    if not voice_name:
+        raise ValueError("音源名を入力してください。")
+    ref_wav_text = ref_wav.strip() or None
+    voice_caption_text = voice_caption.strip() or None
+    style_caption_text = style_caption.strip() or None
+    seed_value = parse_optional_int_text(seed, "seed")
+    duration_value = parse_float_text(duration_scale, "duration_scale")
+    data: dict[str, Any] = {}
+    if ref_wav_text is not None:
+        data["ref_wav"] = ref_wav_text
+    if voice_caption_text is not None:
+        data["voice_caption"] = voice_caption_text
+    if style_caption_text is not None:
+        data["style_caption"] = style_caption_text
+    if text_prefix:
+        data["text_prefix"] = text_prefix
+    if text_suffix:
+        data["text_suffix"] = text_suffix
+    if duration_value != 1.0:
+        data["duration_scale"] = duration_value
+    if seed_value is not None:
+        data["seed"] = seed_value
+    profile = VoiceProfile.from_dict(data, voice_name)
+    return voice_profile_to_data(profile)
+
+
+def build_server_config_data(
+    original: dict[str, Any],
+    form_values: dict[str, Any],
+    voices: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge global and voice form values into a server config document for saving."""
+    if not isinstance(original, dict):
+        raise ValueError("元のサーバー設定が JSON オブジェクトではありません。")
+    data = copy.deepcopy(original)
+
+    mode = form_values["checkpoint_mode"]
+    if mode not in {"hf", "local"}:
+        raise ValueError(f"チェックポイント種別が不正です: {mode!r}")
+    checkpoint = str(form_values["checkpoint"]).strip()
+    if not checkpoint:
+        raise ValueError("チェックポイントを入力してください。")
+    if mode == "local":
+        data["checkpoint"] = checkpoint
+        data["hf_checkpoint"] = None
+    else:
+        data["checkpoint"] = None
+        data["hf_checkpoint"] = checkpoint
+
+    data["codec_repo"] = str(form_values["codec_repo"]).strip() or DEFAULT_CODEC_REPO
+    for key in ("model_device", "codec_device", "model_precision", "codec_precision"):
+        value = str(form_values[key]).strip()
+        data[key] = value or None
+    for key in ("low_vram", "pin_memory", "rf_cuda_graph", "mf_cuda_graph", "trim_tail", "warmup"):
+        data[key] = bool(form_values[key])
+    data["t_schedule_mode"] = str(form_values["t_schedule_mode"])
+    data["num_steps"] = parse_optional_int_text(str(form_values["num_steps"]), "num_steps")
+    data["cfg_guidance_mode"] = str(form_values["cfg_guidance_mode"])
+    for key in ("cfg_scale_text", "cfg_scale_speaker", "cfg_scale_voice", "cfg_scale_style"):
+        data[key] = parse_float_text(str(form_values[key]), key)
+    data["warmup_text"] = str(form_values["warmup_text"])
+    data["voices"] = copy.deepcopy(voices)
+    return data
 
 
 @dataclass(frozen=True)
@@ -827,6 +1049,16 @@ class ReaderWindow(_WindowBase):
         self._connect_in_progress = False
         self._connect_pending = False
         self._connect_generation = 0
+        self._server_config_path = Path(
+            getattr(options, "server_config", None) or default_config_path()
+        ).expanduser()
+        self._server_config_data: dict[str, Any] = {}
+        self._server_config_voices: dict[str, dict[str, Any]] = {}
+        self._server_config_voice_names: list[str] = []
+        self._selected_server_config_voice: str | None = None
+        self._server_config_widgets: dict[str, Any] = {}
+        self._server_config_loading = False
+        self._server_config_loaded = False
 
         window_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         window_box.set_margin_top(18)
@@ -973,11 +1205,6 @@ class ReaderWindow(_WindowBase):
         self._build_setup_controls(service_panel)
         service_panel.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
-        service_heading = Gtk.Label(label="サービス管理")
-        service_heading.add_css_class("heading")
-        service_heading.set_xalign(0)
-        service_panel.append(service_heading)
-
         # The service/log sidebar scrolls independently; the main reader column
         # stays fixed and never gains a page scrollbar.
         self.service_scroll = Gtk.ScrolledWindow()
@@ -988,6 +1215,12 @@ class ReaderWindow(_WindowBase):
         service_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.service_content = service_content
         self.service_scroll.set_child(service_content)
+        self._build_server_config_controls(service_content)
+        service_content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        service_heading = Gtk.Label(label="サービス管理")
+        service_heading.add_css_class("heading")
+        service_heading.set_xalign(0)
+        service_content.append(service_heading)
         self._build_service_controls(service_content)
 
         self.on_text_changed(self.text_view.get_buffer())
@@ -1055,6 +1288,427 @@ class ReaderWindow(_WindowBase):
         button.connect("clicked", callback)
         box.append(button)
         return button
+
+    # -------------------------------------------- Irodori-TTS server config panel
+
+    def _append_config_entry(self, parent: Any, key: str, title: str) -> Any:
+        label = Gtk.Label(label=title, xalign=0)
+        parent.append(label)
+        entry = Gtk.Entry()
+        entry.set_hexpand(True)
+        parent.append(entry)
+        self._server_config_widgets[key] = entry
+        return entry
+
+    def _append_config_dropdown(self, parent: Any, key: str, title: str, labels: list[str]) -> Any:
+        label = Gtk.Label(label=title, xalign=0)
+        parent.append(label)
+        dropdown = Gtk.DropDown.new_from_strings(labels)
+        dropdown.set_hexpand(True)
+        parent.append(dropdown)
+        self._server_config_widgets[key] = dropdown
+        return dropdown
+
+    def _append_config_text_view(
+        self, parent: Any, key: str, title: str, *, height: int = 64
+    ) -> Any:
+        label = Gtk.Label(label=title, xalign=0)
+        parent.append(label)
+        view = Gtk.TextView()
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.set_size_request(-1, height)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(height)
+        scroll.set_child(view)
+        parent.append(scroll)
+        self._server_config_widgets[key] = view
+        return view
+
+    @staticmethod
+    def _config_text_view_text(view: Any) -> str:
+        buffer = view.get_buffer()
+        start, end = buffer.get_bounds()
+        return str(buffer.get_text(start, end, False))
+
+    def _build_server_config_controls(self, container: Any) -> None:
+        expander = Gtk.Expander(label="Irodori-TTS サーバー設定（音源）")
+        expander.set_expanded(False)
+        container.append(expander)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(8)
+        expander.set_child(box)
+
+        path_label = Gtk.Label(label=f"設定ファイル: {self._server_config_path}", xalign=0)
+        path_label.add_css_class("dim-label")
+        path_label.set_wrap(True)
+        path_label.set_selectable(True)
+        box.append(path_label)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.append(buttons)
+        reload_button = Gtk.Button(label="↻ 再読み込み")
+        reload_button.connect("clicked", self.on_server_config_reload)
+        buttons.append(reload_button)
+        save_button = Gtk.Button(label="保存")
+        save_button.add_css_class("suggested-action")
+        save_button.set_hexpand(True)
+        save_button.connect("clicked", self.on_server_config_save)
+        buttons.append(save_button)
+        status_label = Gtk.Label(label="", xalign=0)
+        status_label.set_wrap(True)
+        status_label.set_selectable(True)
+        box.append(status_label)
+        self._server_config_widgets = {
+            "expander": expander,
+            "reload": reload_button,
+            "save": save_button,
+            "status": status_label,
+        }
+
+        global_expander = Gtk.Expander(label="サーバー基本設定")
+        global_expander.set_expanded(False)
+        box.append(global_expander)
+        global_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        global_box.set_margin_top(6)
+        global_expander.set_child(global_box)
+        self._append_config_dropdown(
+            global_box,
+            "checkpoint_mode",
+            "チェックポイント種別",
+            [label for _value, label in SERVER_CONFIG_CHECKPOINT_MODES],
+        )
+        self._append_config_entry(global_box, "checkpoint", "チェックポイント")
+        self._append_config_entry(global_box, "codec_repo", "コーデックリポジトリ")
+        self._append_config_dropdown(
+            global_box,
+            "t_schedule_mode",
+            "t_schedule_mode",
+            list(SERVER_CONFIG_T_SCHEDULE_MODES),
+        )
+        self._append_config_entry(global_box, "num_steps", "num_steps（空欄で既定）")
+        self._append_config_dropdown(
+            global_box,
+            "cfg_guidance_mode",
+            "cfg_guidance_mode",
+            list(SERVER_CONFIG_GUIDANCE_MODES),
+        )
+        for key in (
+            "cfg_scale_text",
+            "cfg_scale_speaker",
+            "cfg_scale_voice",
+            "cfg_scale_style",
+        ):
+            self._append_config_entry(global_box, key, key)
+        for key in ("model_device", "codec_device", "model_precision", "codec_precision"):
+            self._append_config_entry(global_box, key, f"{key}（空欄で自動）")
+        for key in (
+            "low_vram",
+            "pin_memory",
+            "rf_cuda_graph",
+            "mf_cuda_graph",
+            "trim_tail",
+            "warmup",
+        ):
+            check = Gtk.CheckButton(label=key)
+            global_box.append(check)
+            self._server_config_widgets[key] = check
+        self._append_config_entry(global_box, "warmup_text", "warmup_text")
+
+        voice_heading = Gtk.Label(label="音源プロファイル", xalign=0)
+        voice_heading.add_css_class("heading")
+        box.append(voice_heading)
+        self._append_config_dropdown(box, "voice_selector", "編集する音源", ["（未読込）"])
+        self._server_config_widgets["voice_selector"].connect(
+            "notify::selected", self.on_server_config_voice_changed
+        )
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.append(add_row)
+        new_voice = Gtk.Entry()
+        new_voice.set_placeholder_text("新しい音源名")
+        new_voice.set_hexpand(True)
+        add_row.append(new_voice)
+        self._server_config_widgets["new_voice_name"] = new_voice
+        add_button = Gtk.Button(label="追加")
+        add_button.connect("clicked", self.on_server_config_voice_add)
+        add_row.append(add_button)
+        delete_button = Gtk.Button(label="削除")
+        delete_button.connect("clicked", self.on_server_config_voice_delete)
+        add_row.append(delete_button)
+        self._append_config_entry(box, "voice_ref_wav", "ref_wav（参照 WAV）")
+        self._append_config_text_view(box, "voice_voice_caption", "voice_caption")
+        self._append_config_text_view(box, "voice_style_caption", "style_caption")
+        self._append_config_entry(box, "voice_text_prefix", "text_prefix")
+        self._append_config_entry(box, "voice_text_suffix", "text_suffix")
+        self._append_config_entry(box, "voice_duration_scale", "duration_scale")
+        self._append_config_entry(box, "voice_seed", "seed（空欄で未指定）")
+        note = Gtk.Label(
+            label=(
+                "ref_wav と voice_caption はどちらか一方だけ指定できます。"
+                "相対パスは設定ファイルのディレクトリ基準です。"
+            ),
+            xalign=0,
+        )
+        note.add_css_class("dim-label")
+        note.set_wrap(True)
+        box.append(note)
+        self._reload_server_config()
+
+    def _set_server_config_status(self, text: str, *, error: bool = False) -> None:
+        status_label = self._server_config_widgets.get("status")
+        if status_label is None:
+            return
+        status_label.set_text(text)
+        if error:
+            status_label.add_css_class("error")
+        else:
+            status_label.remove_css_class("error")
+
+    def _set_server_config_loaded(self, loaded: bool) -> None:
+        self._server_config_loaded = loaded
+        save_button = self._server_config_widgets.get("save")
+        if save_button is not None:
+            save_button.set_sensitive(loaded)
+
+    def _populate_server_config_global_form(self, values: dict[str, Any]) -> None:
+        widgets = self._server_config_widgets
+        modes = [value for value, _label in SERVER_CONFIG_CHECKPOINT_MODES]
+        widgets["checkpoint_mode"].set_selected(modes.index(values["checkpoint_mode"]))
+        for key in (
+            "checkpoint",
+            "codec_repo",
+            "model_device",
+            "codec_device",
+            "model_precision",
+            "codec_precision",
+            "num_steps",
+            "cfg_scale_text",
+            "cfg_scale_speaker",
+            "cfg_scale_voice",
+            "cfg_scale_style",
+            "warmup_text",
+        ):
+            widgets[key].set_text(str(values[key]))
+        widgets["t_schedule_mode"].set_selected(
+            list(SERVER_CONFIG_T_SCHEDULE_MODES).index(values["t_schedule_mode"])
+        )
+        widgets["cfg_guidance_mode"].set_selected(
+            list(SERVER_CONFIG_GUIDANCE_MODES).index(values["cfg_guidance_mode"])
+        )
+        for key in (
+            "low_vram",
+            "pin_memory",
+            "rf_cuda_graph",
+            "mf_cuda_graph",
+            "trim_tail",
+            "warmup",
+        ):
+            widgets[key].set_active(bool(values[key]))
+
+    def _read_server_config_global_form(self) -> dict[str, Any]:
+        widgets = self._server_config_widgets
+
+        def selected_value(key: str, values: Sequence[str]) -> str:
+            index = int(widgets[key].get_selected())
+            if not 0 <= index < len(values):
+                raise ValueError(f"{key} を選択してください。")
+            return str(values[index])
+
+        return {
+            "checkpoint_mode": selected_value(
+                "checkpoint_mode", [value for value, _label in SERVER_CONFIG_CHECKPOINT_MODES]
+            ),
+            "checkpoint": widgets["checkpoint"].get_text(),
+            "codec_repo": widgets["codec_repo"].get_text(),
+            "model_device": widgets["model_device"].get_text(),
+            "codec_device": widgets["codec_device"].get_text(),
+            "model_precision": widgets["model_precision"].get_text(),
+            "codec_precision": widgets["codec_precision"].get_text(),
+            "low_vram": bool(widgets["low_vram"].get_active()),
+            "pin_memory": bool(widgets["pin_memory"].get_active()),
+            "t_schedule_mode": selected_value("t_schedule_mode", SERVER_CONFIG_T_SCHEDULE_MODES),
+            "num_steps": widgets["num_steps"].get_text(),
+            "cfg_guidance_mode": selected_value("cfg_guidance_mode", SERVER_CONFIG_GUIDANCE_MODES),
+            "cfg_scale_text": widgets["cfg_scale_text"].get_text(),
+            "cfg_scale_speaker": widgets["cfg_scale_speaker"].get_text(),
+            "cfg_scale_voice": widgets["cfg_scale_voice"].get_text(),
+            "cfg_scale_style": widgets["cfg_scale_style"].get_text(),
+            "rf_cuda_graph": bool(widgets["rf_cuda_graph"].get_active()),
+            "mf_cuda_graph": bool(widgets["mf_cuda_graph"].get_active()),
+            "trim_tail": bool(widgets["trim_tail"].get_active()),
+            "warmup": bool(widgets["warmup"].get_active()),
+            "warmup_text": widgets["warmup_text"].get_text(),
+        }
+
+    def _populate_server_config_voice_form(self, name: str) -> None:
+        profile_data = self._server_config_voices.get(name, {})
+        try:
+            profile = VoiceProfile.from_dict(profile_data, name)
+        except ValueError as exc:
+            self._set_server_config_status(f"音源 {name} の設定が不正です: {exc}", error=True)
+            return
+        widgets = self._server_config_widgets
+        widgets["voice_ref_wav"].set_text(profile.ref_wav or "")
+        widgets["voice_voice_caption"].get_buffer().set_text(profile.voice_caption or "")
+        widgets["voice_style_caption"].get_buffer().set_text(profile.style_caption or "")
+        widgets["voice_text_prefix"].set_text(profile.text_prefix)
+        widgets["voice_text_suffix"].set_text(profile.text_suffix)
+        widgets["voice_duration_scale"].set_text(str(profile.duration_scale))
+        widgets["voice_seed"].set_text("" if profile.seed is None else str(profile.seed))
+
+    def _read_server_config_voice_form(self, name: str) -> dict[str, Any]:
+        widgets = self._server_config_widgets
+        return build_voice_profile_data(
+            name,
+            ref_wav=widgets["voice_ref_wav"].get_text(),
+            voice_caption=self._config_text_view_text(widgets["voice_voice_caption"]),
+            style_caption=self._config_text_view_text(widgets["voice_style_caption"]),
+            text_prefix=widgets["voice_text_prefix"].get_text(),
+            text_suffix=widgets["voice_text_suffix"].get_text(),
+            duration_scale=widgets["voice_duration_scale"].get_text(),
+            seed=widgets["voice_seed"].get_text(),
+        )
+
+    def _load_server_config_voice_selector(self, select_name: str | None) -> None:
+        names = list(self._server_config_voices.keys())
+        self._server_config_voice_names = names
+        selected = names.index(select_name) if select_name in names else 0
+        dropdown = self._server_config_widgets["voice_selector"]
+        self._server_config_loading = True
+        try:
+            dropdown.set_model(Gtk.StringList.new(names))
+            if names:
+                dropdown.set_selected(selected)
+        finally:
+            self._server_config_loading = False
+        self._selected_server_config_voice = names[selected] if names else None
+        if self._selected_server_config_voice is not None:
+            self._populate_server_config_voice_form(self._selected_server_config_voice)
+
+    def _commit_server_config_voice_form(self) -> bool:
+        name = self._selected_server_config_voice
+        if name is None:
+            return True
+        try:
+            profile_data = self._read_server_config_voice_form(name)
+        except ValueError as exc:
+            self._set_server_config_status(f"入力エラー: {exc}", error=True)
+            return False
+        self._server_config_voices[name] = profile_data
+        return True
+
+    def _reload_server_config(self) -> None:
+        previous = self._selected_server_config_voice
+        try:
+            data = load_server_config_data(self._server_config_path)
+            values = server_config_form_values(data, self._server_config_path)
+            voices = server_config_voice_data(data)
+        except Exception as exc:
+            self._server_config_data = {}
+            self._server_config_voices = {}
+            self._server_config_voice_names = []
+            self._selected_server_config_voice = None
+            self._set_server_config_loaded(False)
+            message = f"設定を読み込めませんでした: {exc}"
+            self._set_server_config_status(message, error=True)
+            print(f"speech_dispatcher/app.py: {message}", file=sys.stderr)
+            return
+        self._server_config_data = data
+        self._server_config_voices = voices
+        self._populate_server_config_global_form(values)
+        self._load_server_config_voice_selector(previous)
+        self._set_server_config_loaded(True)
+        self._set_server_config_status(
+            f"設定を読み込みました（音源 {len(voices)} 件）。編集後は「保存」を押してください。"
+        )
+
+    def on_server_config_reload(self, _button: Any) -> None:
+        self._reload_server_config()
+
+    def on_server_config_voice_changed(self, dropdown: Any, _pspec: Any) -> None:
+        if self._server_config_loading or not self._server_config_loaded:
+            return
+        names = self._server_config_voice_names
+        index = int(dropdown.get_selected())
+        if not 0 <= index < len(names):
+            return
+        new_name = names[index]
+        old_name = self._selected_server_config_voice
+        if new_name == old_name:
+            return
+        if old_name is not None and old_name in self._server_config_voices:
+            try:
+                profile_data = self._read_server_config_voice_form(old_name)
+            except ValueError as exc:
+                self._set_server_config_status(f"入力エラー: {exc}", error=True)
+                self._server_config_loading = True
+                try:
+                    dropdown.set_selected(names.index(old_name))
+                finally:
+                    self._server_config_loading = False
+                return
+            self._server_config_voices[old_name] = profile_data
+        self._selected_server_config_voice = new_name
+        self._populate_server_config_voice_form(new_name)
+        self._set_server_config_status(f"編集中の音源: {new_name}")
+
+    def on_server_config_voice_add(self, _button: Any) -> None:
+        if not self._server_config_loaded:
+            return
+        name_entry = self._server_config_widgets["new_voice_name"]
+        name = name_entry.get_text().strip()
+        if not name:
+            self._set_server_config_status("追加する音源名を入力してください。", error=True)
+            return
+        if name in self._server_config_voices:
+            self._set_server_config_status(f"音源 {name} は既に存在します。", error=True)
+            return
+        if not self._commit_server_config_voice_form():
+            return
+        self._server_config_voices[name] = {}
+        name_entry.set_text("")
+        self._load_server_config_voice_selector(name)
+        self._set_server_config_status(f"音源 {name} を追加しました（保存で確定します）。")
+
+    def on_server_config_voice_delete(self, _button: Any) -> None:
+        if not self._server_config_loaded:
+            return
+        name = self._selected_server_config_voice
+        if name is None or name not in self._server_config_voices:
+            return
+        if len(self._server_config_voices) <= 1:
+            self._set_server_config_status("最後の音源は削除できません。", error=True)
+            return
+        names = list(self._server_config_voices.keys())
+        index = names.index(name)
+        del self._server_config_voices[name]
+        remaining = list(self._server_config_voices.keys())
+        next_name = remaining[min(index, len(remaining) - 1)]
+        self._load_server_config_voice_selector(next_name)
+        self._set_server_config_status(f"音源 {name} を削除しました（保存で確定します）。")
+
+    def on_server_config_save(self, _button: Any) -> None:
+        if not self._server_config_loaded:
+            self._set_server_config_status("先に設定ファイルを読み込んでください。", error=True)
+            return
+        try:
+            if not self._commit_server_config_voice_form():
+                return
+            data = build_server_config_data(
+                self._server_config_data,
+                self._read_server_config_global_form(),
+                self._server_config_voices,
+            )
+            save_server_config_data(self._server_config_path, data)
+        except Exception as exc:
+            message = f"保存に失敗しました: {exc}"
+            self._set_server_config_status(message, error=True)
+            print(f"speech_dispatcher/app.py: {message}", file=sys.stderr)
+            return
+        self._server_config_data = data
+        self._set_server_config_status(
+            "保存しました。Irodori-TTS デーモンを再起動すると反映されます。"
+        )
 
     def _build_setup_controls(self, panel: Any) -> None:
         heading = Gtk.Label(label="セットアップ", xalign=0)
@@ -2134,6 +2788,15 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Start with SSML mode enabled.",
+    )
+    parser.add_argument(
+        "--server-config",
+        type=Path,
+        default=None,
+        help=(
+            "Irodori-TTS server config.json to edit in the sidebar "
+            "(default: IRODORI_SPD_CONFIG or the XDG config path)."
+        ),
     )
     state_group = parser.add_mutually_exclusive_group()
     state_group.add_argument(
