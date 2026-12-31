@@ -1,17 +1,18 @@
 # Irodori-TTS の Speech Dispatcher 連携
 
-Speech Dispatcher (`sd_generic`) から Irodori-TTS v5 を使うための常駐デーモンと軽量クライアントです。
+Speech Dispatcher のカスタム出力モジュールから Irodori-TTS v5 を使うための常駐デーモンと軽量クライアントです。
 
 ## 構成
 
 - `server.py`: モデルをメモリ（GPU/CPU）に常駐させ、Unix ドメインソケットで合成要求を受けるデーモン。Speech Dispatcher のデフォルト `Timeout 5` で出力モジュールが終了してもモデルを再ロードしません。
-- `client.py`: 標準ライブラリのみの軽量クライアント（PyTorch を import しないため高速起動）。`sd_generic` から呼ばれて WAV を標準出力へ流し、`$PLAY_COMMAND` に渡します。
+- `client.py`: 標準ライブラリのみの軽量クライアント（PyTorch を import しないため高速起動）。`sd_irodori.py` から呼ばれて WAV を標準出力へ流します。
+- `sd_irodori.py`: Speech Dispatcher のカスタム出力モジュール。発話テキスト全体をモジュールプロトコルで受け取り、シェルコマンドの引数長制限を受けずに `client.py --stdin` へ渡します。WAV は設定した `PlayCommand`（既定 `play -q -`）へストリームし、停止・一時停止・再開を処理します。
 - `app.py`: GTK4 の Speech Dispatcher リーダー。出力モジュール・言語・音声・速度・声の高さ・音量・句読点・スペリング・SSML を操作でき、一時停止・再開・現在の発話の停止・キュー全取消とサーバーの発話イベント表示に対応します。終了時に設定を保存し、次回起動時に復元します。
 - `config.py`: 設定読み込み・バリデーション・話速/音量マッピング。
-- `irodori-generic.conf`: `sd_generic` 用テンプレート。
+- `irodori.conf`: `sd_irodori.py` 用の設定テンプレート。
 - `config.example.json`: サーバー設定とボイスプロファイルの例。
 - `irodori-tts-spd.service`: `systemd --user` 用ユニットファイル。
-- `install.sh`: `~/.config/speech-dispatcher/modules/` と `~/.config/irodori-tts-spd/` に設定を配置するスクリプト（`--uninstall` / `--purge` で削除も可能）。
+- `install.sh`: `~/.config/speech-dispatcher/modules/` に `sd_irodori` ランチャーと `irodori.conf` を、`~/.config/irodori-tts-spd/` に設定を配置するスクリプト（`--uninstall` / `--purge` で削除も可能）。
 - `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。候補と検証音声は音響評価の前に `KG.versatile_audio_super_resolution` の AudioSR で 48 kHz へ超解像度化します。`--list-presets` で利用可能なプリセットを一覧表示できます。
 - `voice_evaluation.py`: `tune_voices.py` と GTK4 リーダーの音源評価で共有する音響指標・スコア・アーティファクト/こもり診断・AudioSR 復元・AADD 診断の処理。重い依存は評価実行時に遅延読み込みします。
 
@@ -34,7 +35,7 @@ chmod +x speech_dispatcher/install.sh
 
 既存の `voices/*.wav` は既定では上書きされません。`tune_voices.py --apply` などで更新した参照音声を配置先へ反映したい場合は `./speech_dispatcher/install.sh --update-voices` を実行してください（`config.json` は既存のまま保持されます）。`config.json` と参照 WAV を同梱の標準設定へ戻したい場合は `./speech_dispatcher/install.sh --reset` を実行します（`--systemd` と併用するとユニットも再生成されます）。
 
-導入したモジュール設定と systemd ユニットを削除する場合は `--uninstall` を実行します。`config.json`・参照 WAV・リーダーの保存設定は既定で保持され、`--purge` を併用すると `~/.config/irodori-tts-spd/` ごと削除します（`speechd.conf` の追記は手動で削除してください）。
+導入したモジュール（`sd_irodori` / `irodori.conf`）と systemd ユニットを削除する場合は `--uninstall` を実行します。`config.json`・参照 WAV・リーダーの保存設定は既定で保持され、`--purge` を併用すると `~/.config/irodori-tts-spd/` ごと削除します（`speechd.conf` の追記は手動で削除してください）。
 
 ```bash
 ./speech_dispatcher/install.sh --uninstall
@@ -49,10 +50,10 @@ chmod +x speech_dispatcher/install.sh
 cp /etc/speech-dispatcher/speechd.conf ~/.config/speech-dispatcher/speechd.conf
 ```
 
-以下を追記（またはコメント解除して編集）します。
+以下を追記（またはコメント解除して編集）します。`AddModule` には `install.sh` が表示する絶対パスを入れてください（`~` や `$HOME` は展開されないため、実際のホームディレクトリに置き換えます。例は `/home/yourname`）。
 
 ```text
-AddModule "irodori" "sd_generic" "irodori-generic.conf"
+AddModule "irodori" "/home/yourname/.config/speech-dispatcher/modules/sd_irodori" "/home/yourname/.config/speech-dispatcher/modules/irodori.conf"
 LanguageDefaultModule "ja" "irodori"
 # 全体を Irodori-TTS にしたい場合:
 # DefaultModule irodori
@@ -99,7 +100,7 @@ spd-say -O                   # モジュール一覧に irodori が表示され�
 spd-say -o irodori "こんにちは。Speech DispatcherからIrodori-TTSを使っています。"
 ```
 
-Speech Dispatcher の再起動が必要なのは、初回セットアップ時と `irodori-generic.conf` / `speechd.conf` を変更・再インストールしたときだけです。`irodori-tts-spd.service` を後から起動・再起動しても Speech Dispatcher の再起動は不要です。`sd_generic` は合成コマンドが非ゼロ終了すると自ら終了し、Speech Dispatcher は終了した出力モジュールを自動では再起動しませんが、`irodori-generic.conf` は失敗時も終了コード 0 にし、`client.py` は起動中のデーモンを待つため、デーモン起動前の発話でモジュールが落ちず、起動後の次の発話からそのまま再生できます。
+Speech Dispatcher の再起動が必要なのは、初回セットアップ時と `sd_irodori.py` / `irodori.conf` / `speechd.conf` を変更・再インストールしたときだけです。`irodori-tts-spd.service` を後から起動・再起動しても Speech Dispatcher の再起動は不要です。`sd_irodori.py` はクライアントや再生コマンドが失敗しても終了せず、`702 END` を返して待機に戻り、`client.py` は起動中のデーモンを待つため、デーモン起動前の発話でモジュールが落ちず、起動後の次の発話からそのまま再生できます。一時停止時は再生プロセス群を止め、再開時は続きから再生し、停止時はプロセス群を終了します。
 
 別のボイスや話速・音量も指定できます:
 
@@ -149,11 +150,11 @@ spd-say -o irodori -i -30 "少し小さめの音量で話します。"
 3. 1文がモデルのトークン上限または1回の生成の音声長上限を超える場合は、その文の中央に最も近い `、` で2分割します。`、` がなければ中央に最も近い空白で分割し、それでも分割できない場合はタグを壊さずに分割できないためエラーにします。分割後の片方がまだ上限を超える場合は同じ規則を繰り返します。
 4. `[笑い]` などの `[...]` タグや `<whisper>...</whisper>` などのスコープ付きタグの内側では分割しません。
 
-`irodori-generic.conf` では `sd_generic` 側の自動分割を止め（`GenericDelimiters "|"` と大きな `GenericMaxChunkLength`）、テキスト全体をデーモンへ渡します。既存環境では `install.sh` を再実行してモジュール設定を更新し、Speech Dispatcher を再起動してください。
+`sd_irodori.py` は Speech Dispatcher の出力モジュールプロトコルで `SPEAK` のテキスト全体を受け取り、`client.py` の標準入力へ渡します。`sd_generic` の `$DATA` をシェルコマンドへ埋め込む方式と違い、Linux の 1 引数あたり約 128 KiB の上限を超える長文（日本語で約 4 万 3 千文字以上）もそのままデーモンへ渡せます。モジュール自身はテキストを分割せず、デーモン側の段落・文単位の分割と無音挿入に任せます。既存環境では `install.sh` を再実行してモジュール設定を更新し、`speechd.conf` の `AddModule` を `sd_irodori` / `irodori.conf` に変更して Speech Dispatcher を再起動してください。
 
 分割した各チャンクには同じボイスプロファイル（`voice_caption` / `ref_wav`、`style_caption`、`text_prefix` / `text_suffix`）と同じ話速（`rate` から計算した `duration_scale`）を適用し、乱数シードも全チャンクで共通にします（`seed` 未指定ならリクエスト開始時に1つ選んで再利用します）。音声は元の順に並べ、同じ段落内の文間には `0.3` 秒、段落間には `0.7` 秒の無音を挿入します。
 
-`client.py` は標準出力へ書き出すとき（`sd_generic` からの通常の再生経路）、デーモンへ `stream: true` を付けて要求します。デーモンは登録済みボイスでは文ごとの長さ推定と合成を遅延実行し、最初のチャンクが合成でき次第、サイズ未確定の RIFF/WAVE ヘッダに続けて PCM を逐次送ります。`client.py` は受け取ったチャンクをそのまま `$PLAY_COMMAND` へフラッシュするため、全文の合成完了を待たずに最初の文から再生が始まり、次の文は前の文の再生中に並行して合成・追加されます。デーモンは再生側への送信を待つスレッドとは別のワーカースレッドで次の文を先読み合成するため、再生がバックプレッシャーで詰まっても後続チャンクの処理は進み、分割間の待ちは設定された無音時間（文間 0.3 秒・段落間 0.7 秒）だけになります。再生速度に合わせて送信がブロックされるストリーム中は、要求読み取り用の 30 秒タイムアウトを送信に適用しません（長いチャンクでも `timed out` にならず、切断時は送信エラーで終了します）。`--output` でファイルへ保存する場合や、ストリーム未対応のデーモンへ接続した場合は従来どおり完成した1つの WAV を返します。
+`client.py` は標準出力へ書き出すとき（`sd_irodori.py` からの通常の再生経路）、デーモンへ `stream: true` を付けて要求します。デーモンは登録済みボイスでは文ごとの長さ推定と合成を遅延実行し、最初のチャンクが合成でき次第、サイズ未確定の RIFF/WAVE ヘッダに続けて PCM を逐次送ります。`client.py` は受け取ったチャンクをそのまま `sd_irodori.py` の再生パイプ（`irodori.conf` の `PlayCommand`、既定 `play -q -`）へフラッシュするため、全文の合成完了を待たずに最初の文から再生が始まり、次の文は前の文の再生中に並行して合成・追加されます。デーモンは再生側への送信を待つスレッドとは別のワーカースレッドで次の文を先読み合成するため、再生がバックプレッシャーで詰まっても後続チャンクの処理は進み、分割間の待ちは設定された無音時間（文間 0.3 秒・段落間 0.7 秒）だけになります。再生速度に合わせて送信がブロックされるストリーム中は、要求読み取り用の 30 秒タイムアウトを送信に適用しません（長いチャンクでも `timed out` にならず、切断時は送信エラーで終了します）。`--output` でファイルへ保存する場合や、ストリーム未対応のデーモンへ接続した場合は従来どおり完成した1つの WAV を返します。
 
 分割が必要なリクエストは登録済みのボイス名（`config.json` の `voices` のキー）を指定する必要があります。`voice` が `none`・未指定・未登録の名前で、かつ文や長さによる分割が発生する場合は `invalid_argument` エラーを返します。分割が不要な単文では従来どおり `default`（なければ先頭のボイス）へフォールバックします。
 
@@ -245,5 +246,5 @@ python3 speech_dispatcher/tune_voices.py --voices deep_male --candidates 8 --app
 
 ## 注意事項
 
-- 発話が中断された場合（`spd-say -C` やスクリーンリーダーの停止）、再生パイプは `sd_generic` によって停止され、合成待ちキュー内で既に切断されたリクエストはスキップされます。
+- 発話が中断された場合（`spd-say -C` やスクリーンリーダーの停止）、再生パイプは `sd_irodori.py` がプロセスグループごと停止し、合成待ちキュー内で既に切断されたリクエストはスキップされます。
 - 初回起動時（`warmup: true`）に Triton カーネルや CUDA Graph のコンパイルが走るため数秒〜十数秒かかりますが、2 回目以降の合成は高速です。

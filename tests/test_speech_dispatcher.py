@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import torch
 
-from speech_dispatcher import client, long_text, server, voice_evaluation
+from speech_dispatcher import client, long_text, sd_irodori, server, voice_evaluation
 from speech_dispatcher.config import (
     ServerConfig,
     VoiceProfile,
@@ -78,6 +78,41 @@ class ConfigAndMappingTests(unittest.TestCase):
             "<soft>おやすみ。</soft>",
         )
         self.assertEqual(apply_text_prefix("   ", "[calm, clear]"), "")
+
+    def test_output_module_text_helpers_strip_wrapper_and_resume_markers(self) -> None:
+        self.assertEqual(
+            sd_irodori.strip_speak_wrapper("<speak>こんにちは。</speak>"),
+            "こんにちは。",
+        )
+        self.assertEqual(
+            sd_irodori.strip_speak_wrapper("<speak><whisper>内側</whisper></speak>"),
+            "<whisper>内側</whisper>",
+        )
+        self.assertEqual(sd_irodori.strip_speak_wrapper("そのまま"), "そのまま")
+        self.assertEqual(
+            sd_irodori.strip_resume_markers(" speak 一時停止  speak "),
+            "一時停止",
+        )
+        self.assertEqual(
+            sd_irodori.strip_resume_markers("通常のテキスト"),
+            "通常のテキスト",
+        )
+
+    def test_output_module_config_rejects_invalid_directives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "irodori.conf"
+            conf.write_text(
+                'PlayCommand "play -q -"\n'
+                'AddVoice "ja" "FEMALE1" "default"\n'
+                'DefaultVoice "default"\n'
+                'UnknownDirective "x"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "unknown directive"):
+                sd_irodori.ModuleConfig.load(conf)
+            conf.write_text('AddVoice "ja" "FEMALE1" "default"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing PlayCommand"):
+                sd_irodori.ModuleConfig.load(conf)
 
     def test_voice_profile_rejects_both_voice_caption_and_ref_wav(self) -> None:
         with self.assertRaises(ValueError):
@@ -1604,20 +1639,17 @@ class ConfigAndMappingTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "Checkpoint file not found"):
                 server.validate_runtime_files(cfg_missing_ckpt)
 
-    def test_generic_conf_voices_match_example_config(self) -> None:
+    def test_output_module_conf_voices_match_example_config(self) -> None:
         import re
 
         cfg = ServerConfig.load(REPO_ROOT / "speech_dispatcher" / "config.example.json")
-        conf_text = (REPO_ROOT / "speech_dispatcher" / "irodori-generic.conf").read_text(
-            encoding="utf-8"
-        )
+        conf_text = (REPO_ROOT / "speech_dispatcher" / "irodori.conf").read_text(encoding="utf-8")
         conf_voices = set(
             re.findall(r'^AddVoice\s+"[^"]+"\s+"[^"]+"\s+"([^"]+)"', conf_text, flags=re.MULTILINE)
         )
         self.assertEqual(conf_voices, set(cfg.voices.keys()))
-        self.assertIn('GenericDelimiters "|"', conf_text)
-        self.assertIn("GenericMaxChunkLength 1000000", conf_text)
-        self.assertIn("$PLAY_COMMAND || true", conf_text)
+        self.assertIn('PlayCommand "play -q -"', conf_text)
+        self.assertNotIn("$DATA", conf_text)
         for name, profile in cfg.voices.items():
             if profile.text_prefix.startswith("<whisper>"):
                 self.assertTrue(profile.text_suffix.endswith("</whisper>"), name)
@@ -3886,27 +3918,22 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_send.assert_not_called()
 
-    @unittest.skipUnless(
-        Path("/usr/lib/speech-dispatcher-modules/sd_generic").exists(),
-        "sd_generic not installed",
-    )
-    def test_sd_generic_invokes_client_with_japanese_and_quotes(self) -> None:
+    def test_output_module_invokes_client_with_japanese_and_quotes(self) -> None:
         out_wav = Path(self.tmp.name) / "captured.wav"
-        template = (REPO_ROOT / "speech_dispatcher" / "irodori-generic.conf").read_text(
-            encoding="utf-8"
-        )
-        rendered = template.replace("__PYTHON__", sys.executable).replace(
-            "__REPO_ROOT__", str(REPO_ROOT)
-        )
-        rendered = rendered.replace("$PLAY_COMMAND", f"cat > '{out_wav}'")
-        conf_path = Path(self.tmp.name) / "irodori-generic.conf"
+        template = (REPO_ROOT / "speech_dispatcher" / "irodori.conf").read_text(encoding="utf-8")
+        rendered = template.replace('PlayCommand "play -q -"', f"PlayCommand \"cat > '{out_wav}'\"")
+        conf_path = Path(self.tmp.name) / "irodori.conf"
         conf_path.write_text(rendered, encoding="utf-8")
 
         env = os.environ.copy()
         env["IRODORI_SPD_SOCKET"] = str(self.sock_path)
 
         proc = subprocess.Popen(
-            ["/usr/lib/speech-dispatcher-modules/sd_generic", str(conf_path)],
+            [
+                sys.executable,
+                str(REPO_ROOT / "speech_dispatcher" / "sd_irodori.py"),
+                str(conf_path),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3930,17 +3957,30 @@ class SocketProtocolTests(unittest.TestCase):
             proc.stdin.flush()
             _read_until("299 OK")
 
+            proc.stdin.write("AUDIO\naudio_output_method=server\n.\n")
+            proc.stdin.flush()
+            _read_until("300")
+            proc.stdin.write("AUDIO\naudio_output_method=pulse\n.\n")
+            proc.stdin.flush()
+            _read_until("203 OK AUDIO INITIALIZED")
+
             proc.stdin.write("LIST VOICES\n")
             proc.stdin.flush()
             voice_lines = _read_until("200 OK")
-            self.assertTrue(any("default\tja\tFEMALE1" in line for line in voice_lines))
+            self.assertIn("200-default\tja\tFEMALE1", voice_lines)
+            self.assertIn("200-girl\ten\tCHILD_FEMALE", voice_lines)
+            proc.stdin.write("LIST VOICES ja\n")
+            proc.stdin.flush()
+            ja_lines = _read_until("200 OK")
+            self.assertIn("200-default\tja\tFEMALE1", ja_lines)
+            self.assertFalse(any("\ten\t" in line for line in ja_lines))
 
             proc.stdin.write("SET\nlanguage=ja\nrate=50\nvolume=80\nvoice=female2\n.\n")
             proc.stdin.flush()
             _read_until("203 OK SETTINGS RECEIVED")
 
             text = "こんにちは It's $(id) `uname`!"
-            proc.stdin.write(f"SPEAK\n{text}\n.\n")
+            proc.stdin.write(f"SPEAK\n<speak>{text}</speak>\n.\n")
             proc.stdin.flush()
             _read_until("702 END")
 
@@ -3951,7 +3991,10 @@ class SocketProtocolTests(unittest.TestCase):
             proc.stdin.flush()
             _read_until("702 END")
 
-            long_text = "これは長い文章です。This is a long sentence. " * 30
+            # Larger than Linux's 128 KiB MAX_ARG_STRLEN: the module must stream it to
+            # client.py over stdin instead of embedding it in a shell command.
+            long_text = "これは長い文章です。This is a long sentence. " * 3000
+            self.assertGreater(len(long_text.encode("utf-8")), 128 * 1024)
             proc.stdin.write(f"SPEAK\n{long_text}\n.\n")
             proc.stdin.flush()
             _read_until("702 END")
@@ -3967,7 +4010,7 @@ class SocketProtocolTests(unittest.TestCase):
                 if stream is not None:
                     stream.close()
 
-        self.assertTrue(out_wav.exists(), "sd_generic did not write captured WAV")
+        self.assertTrue(out_wav.exists(), "output module did not write captured WAV")
         self.assertEqual(len(self.engine.calls), 3)
         call = self.engine.calls[0]
         self.assertEqual(call["text"], text)
@@ -3981,21 +4024,87 @@ class SocketProtocolTests(unittest.TestCase):
             self.assertEqual(wf.getframerate(), 16000)
             self.assertEqual(wf.getnframes(), 160)
 
-    @unittest.skipUnless(
-        Path("/usr/lib/speech-dispatcher-modules/sd_generic").exists(),
-        "sd_generic not installed",
-    )
-    def test_sd_generic_survives_missing_daemon_and_speaks_after_start(self) -> None:
+    def test_output_module_pause_resume_stop_and_quit(self) -> None:
+        template = (REPO_ROOT / "speech_dispatcher" / "irodori.conf").read_text(encoding="utf-8")
+        rendered = template.replace(
+            'PlayCommand "play -q -"', 'PlayCommand "cat > /dev/null; sleep 30"'
+        )
+        conf_path = Path(self.tmp.name) / "pause-irodori.conf"
+        conf_path.write_text(rendered, encoding="utf-8")
+        env = os.environ.copy()
+        env["IRODORI_SPD_SOCKET"] = str(self.sock_path)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(REPO_ROOT / "speech_dispatcher" / "sd_irodori.py"),
+                str(conf_path),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def _read_until(prefix: str) -> list[str]:
+            lines: list[str] = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError(f"EOF waiting for {prefix!r}; got {lines!r}")
+                lines.append(line.strip())
+                if line.startswith(prefix):
+                    return lines
+
+        try:
+            proc.stdin.write("INIT\n")
+            proc.stdin.flush()
+            _read_until("299 OK")
+            proc.stdin.write("SET\nlanguage=ja\nvoice=female2\n.\n")
+            proc.stdin.flush()
+            _read_until("203 OK SETTINGS RECEIVED")
+            text = "一時停止と再開のテスト"
+            proc.stdin.write(f"SPEAK\n{text}\n.\n")
+            proc.stdin.flush()
+            _read_until("701 BEGIN")
+            deadline = time.monotonic() + 2.0
+            while len(self.engine.calls) < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(self.engine.calls), 1)
+            proc.stdin.write("PAUSE\n")
+            proc.stdin.flush()
+            _read_until("704 PAUSED")
+            self.assertEqual(len(self.engine.calls), 1)
+            # Speech Dispatcher resumes by replaying the paused text wrapped with
+            # resume markers; the module continues the existing process instead of
+            # synthesizing the utterance again.
+            proc.stdin.write(f"SPEAK\n<speak> speak {text}  speak </speak>\n.\n")
+            proc.stdin.flush()
+            _read_until("200 OK SPEAKING")
+            self.assertEqual(len(self.engine.calls), 1)
+            proc.stdin.write("STOP\n")
+            proc.stdin.flush()
+            _read_until("703 STOP")
+            started = time.monotonic()
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            proc.wait(timeout=5)
+            self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def test_output_module_survives_missing_daemon_and_speaks_after_start(self) -> None:
         late_socket = Path(self.tmp.name) / "late-generic.sock"
         out_wav = Path(self.tmp.name) / "late-captured.wav"
-        template = (REPO_ROOT / "speech_dispatcher" / "irodori-generic.conf").read_text(
-            encoding="utf-8"
-        )
-        rendered = template.replace("__PYTHON__", sys.executable).replace(
-            "__REPO_ROOT__", str(REPO_ROOT)
-        )
-        rendered = rendered.replace("$PLAY_COMMAND", f"cat > '{out_wav}'")
-        conf_path = Path(self.tmp.name) / "late-irodori-generic.conf"
+        template = (REPO_ROOT / "speech_dispatcher" / "irodori.conf").read_text(encoding="utf-8")
+        rendered = template.replace('PlayCommand "play -q -"', f"PlayCommand \"cat > '{out_wav}'\"")
+        conf_path = Path(self.tmp.name) / "late-irodori.conf"
         conf_path.write_text(rendered, encoding="utf-8")
 
         env = os.environ.copy()
@@ -4003,7 +4112,11 @@ class SocketProtocolTests(unittest.TestCase):
         env["IRODORI_SPD_CONNECT_WAIT"] = "0"
 
         proc = subprocess.Popen(
-            ["/usr/lib/speech-dispatcher-modules/sd_generic", str(conf_path)],
+            [
+                sys.executable,
+                str(REPO_ROOT / "speech_dispatcher" / "sd_irodori.py"),
+                str(conf_path),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -4072,7 +4185,7 @@ class SocketProtocolTests(unittest.TestCase):
                 if stream is not None:
                     stream.close()
 
-        self.assertTrue(out_wav.exists(), "sd_generic did not speak after daemon started")
+        self.assertTrue(out_wav.exists(), "output module did not speak after daemon started")
         self.assertEqual(len(self.engine.calls), 1)
         self.assertEqual(self.engine.calls[0]["text"], "二回目の発話")
         with wave.open(str(out_wav), "rb") as wf:
@@ -4092,15 +4205,24 @@ class SocketProtocolTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori-generic.conf"
+        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori.conf"
+        mod_launcher = xdg_dir / "speech-dispatcher" / "modules" / "sd_irodori"
         cfg_json = xdg_dir / "irodori-tts-spd" / "config.json"
         unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
         self.assertTrue(mod_conf.exists())
+        self.assertTrue(mod_launcher.exists())
+        self.assertTrue(os.access(mod_launcher, os.X_OK))
         self.assertTrue(cfg_json.exists())
         self.assertTrue((xdg_dir / "irodori-tts-spd" / "voices" / "default.wav").exists())
         self.assertTrue(unit.exists())
+        self.assertIn("PlayCommand", mod_conf.read_text(encoding="utf-8"))
         self.assertNotIn("__PYTHON__", mod_conf.read_text(encoding="utf-8"))
         self.assertNotIn("__REPO_ROOT__", mod_conf.read_text(encoding="utf-8"))
+        launcher_text = mod_launcher.read_text(encoding="utf-8")
+        self.assertIn(sys.executable, launcher_text)
+        self.assertIn(str(REPO_ROOT / "speech_dispatcher" / "sd_irodori.py"), launcher_text)
+        self.assertIn(str(mod_launcher), proc.stdout)
+        self.assertIn(str(mod_conf), proc.stdout)
         unit_text = unit.read_text(encoding="utf-8")
         self.assertNotIn("__PYTHON__", unit_text)
         self.assertNotIn("__REPO_ROOT__", unit_text)
@@ -4167,12 +4289,15 @@ class SocketProtocolTests(unittest.TestCase):
             [*install, "--systemd"], env=env, capture_output=True, text=True, check=False
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori-generic.conf"
+        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori.conf"
+        mod_launcher = xdg_dir / "speech-dispatcher" / "modules" / "sd_irodori"
         cfg_json = xdg_dir / "irodori-tts-spd" / "config.json"
         unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
         voice = xdg_dir / "irodori-tts-spd" / "voices" / "default.wav"
         cfg_json.write_text('{"custom": true}\n', encoding="utf-8")
         mod_conf.write_text("stale module\n", encoding="utf-8")
+        mod_launcher.write_text("stale launcher\n", encoding="utf-8")
+        mod_launcher.chmod(0o644)
         unit.write_text("stale unit\n", encoding="utf-8")
         voice.write_bytes(b"stale voice")
 
@@ -4192,7 +4317,13 @@ class SocketProtocolTests(unittest.TestCase):
             voice.read_bytes(),
             (REPO_ROOT / "speech_dispatcher" / "voices" / "default.wav").read_bytes(),
         )
+        self.assertIn("PlayCommand", mod_conf.read_text(encoding="utf-8"))
         self.assertNotIn("__PYTHON__", mod_conf.read_text(encoding="utf-8"))
+        self.assertTrue(os.access(mod_launcher, os.X_OK))
+        self.assertIn(
+            str(REPO_ROOT / "speech_dispatcher" / "sd_irodori.py"),
+            mod_launcher.read_text(encoding="utf-8"),
+        )
         self.assertIn("ExecStart=", unit.read_text(encoding="utf-8"))
         self.assertIn("Reset", proc.stdout)
         self.assertIn("Restored", proc.stdout)
@@ -4207,10 +4338,12 @@ class SocketProtocolTests(unittest.TestCase):
             [*install, "--systemd"], env=env, capture_output=True, text=True, check=False
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori-generic.conf"
+        mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori.conf"
+        mod_launcher = xdg_dir / "speech-dispatcher" / "modules" / "sd_irodori"
         unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
         cfg_dir = xdg_dir / "irodori-tts-spd"
         self.assertTrue(mod_conf.exists())
+        self.assertTrue(mod_launcher.exists())
         self.assertTrue(unit.exists())
         self.assertTrue((cfg_dir / "config.json").exists())
 
@@ -4219,6 +4352,7 @@ class SocketProtocolTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertFalse(mod_conf.exists())
+        self.assertFalse(mod_launcher.exists())
         self.assertFalse(unit.exists())
         self.assertTrue((cfg_dir / "config.json").exists())
         self.assertTrue((cfg_dir / "voices" / "default.wav").exists())

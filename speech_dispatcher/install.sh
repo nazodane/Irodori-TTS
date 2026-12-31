@@ -37,8 +37,9 @@ for arg in "$@"; do
 Usage: $(basename "$0") [--systemd] [--update-voices] [--reset]
        $(basename "$0") --uninstall [--purge]
 
-Install the Irodori-TTS Speech Dispatcher generic module configuration:
-  - ${SPD_MODULES_DIR}/irodori-generic.conf
+Install the Irodori-TTS Speech Dispatcher output module:
+  - ${SPD_MODULES_DIR}/sd_irodori (launcher for speech_dispatcher/sd_irodori.py)
+  - ${SPD_MODULES_DIR}/irodori.conf
   - ${IRODORI_SPD_DIR}/config.json (created only if missing)
   - ${IRODORI_SPD_DIR}/voices/*.wav (copied only if missing)
   - With --systemd: ${SYSTEMD_USER_DIR}/irodori-tts-spd.service
@@ -47,7 +48,7 @@ Options:
   --systemd         Also write the systemd --user service unit.
   --update-voices   Overwrite existing reference WAVs in the config directory.
   --reset           Restore config.json and all reference WAVs to bundled defaults.
-  --uninstall       Remove the installed module config and systemd unit.
+  --uninstall       Remove the installed module files and systemd unit.
   --purge           With --uninstall, also remove ${IRODORI_SPD_DIR}
                     (config, voices, and saved reader settings).
 
@@ -72,13 +73,14 @@ if [[ "$UNINSTALL" -eq 1 ]] && [[ "$INSTALL_SYSTEMD" -eq 1 || "$UPDATE_VOICES" -
 fi
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  module_conf="${SPD_MODULES_DIR}/irodori-generic.conf"
-  if [[ -e "$module_conf" ]]; then
-    rm -f -- "$module_conf"
-    echo "Removed ${module_conf}"
-  else
-    echo "Not installed: ${module_conf}"
-  fi
+  for module_file in "${SPD_MODULES_DIR}/irodori.conf" "${SPD_MODULES_DIR}/sd_irodori"; do
+    if [[ -e "$module_file" ]]; then
+      rm -f -- "$module_file"
+      echo "Removed ${module_file}"
+    else
+      echo "Not installed: ${module_file}"
+    fi
+  done
 
   unit_file="${SYSTEMD_USER_DIR}/irodori-tts-spd.service"
   unit_removed=0
@@ -129,13 +131,22 @@ PYTHON_ESC="$(escape_sed "$PYTHON_BIN")"
 REPO_ESC="$(escape_sed "$REPO_ROOT")"
 CONFIG_PATH_ESC="$(escape_sed "${IRODORI_SPD_DIR}/config.json")"
 
+shell_single_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+PYTHON_SH="$(shell_single_quote "$PYTHON_BIN")"
+MODULE_SH="$(shell_single_quote "${SCRIPT_DIR}/sd_irodori.py")"
+
 mkdir -p "$SPD_MODULES_DIR" "$IRODORI_SPD_DIR"
 
-sed \
-  -e "s|__PYTHON__|${PYTHON_ESC}|g" \
-  -e "s|__REPO_ROOT__|${REPO_ESC}|g" \
-  "${SCRIPT_DIR}/irodori-generic.conf" > "${SPD_MODULES_DIR}/irodori-generic.conf"
-echo "Wrote ${SPD_MODULES_DIR}/irodori-generic.conf"
+printf '%s\n' '#!/bin/sh' "exec ${PYTHON_SH} ${MODULE_SH} \"\$@\"" \
+  > "${SPD_MODULES_DIR}/sd_irodori"
+chmod +x "${SPD_MODULES_DIR}/sd_irodori"
+echo "Wrote ${SPD_MODULES_DIR}/sd_irodori"
+
+cp "${SCRIPT_DIR}/irodori.conf" "${SPD_MODULES_DIR}/irodori.conf"
+echo "Wrote ${SPD_MODULES_DIR}/irodori.conf"
 
 if [[ "$RESET" -eq 1 ]]; then
   cp "${SCRIPT_DIR}/config.example.json" "${IRODORI_SPD_DIR}/config.json"
@@ -183,7 +194,7 @@ Next steps:
 1. Ensure ${SPD_DIR}/speechd.conf exists (copy /etc/speech-dispatcher/speechd.conf if needed)
    and add:
 
-   AddModule "irodori" "sd_generic" "irodori-generic.conf"
+   AddModule "irodori" "${SPD_MODULES_DIR}/sd_irodori" "${SPD_MODULES_DIR}/irodori.conf"
    LanguageDefaultModule "ja" "irodori"
    # Or set as the global default:
    # DefaultModule irodori
