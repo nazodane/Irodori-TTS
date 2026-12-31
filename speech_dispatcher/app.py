@@ -42,12 +42,13 @@ try:
 
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk", "4.0")
-    from gi.repository import Gdk, Gio, GLib, Gtk
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 except Exception:  # Allow helper functions to be imported without PyGObject.
     Gdk = None
     Gio = None
     GLib = None
     Gtk = None
+    Pango = None
 
 try:
     import speechd
@@ -904,50 +905,60 @@ def apply_tag_completion(
 
 
 class TagAutocomplete:
-    """Attach a keyboard-driven tag suggestion popover to one GTK entry."""
+    """Attach a keyboard-driven inline suggestion list to one GTK entry."""
 
     def __init__(self, entry: Any, catalog: Sequence[TagEntry]) -> None:
         self.entry = entry
         self.catalog = catalog
         self._applying = False
+        self._focused = False
         self._context: TagCompletionContext | None = None
         self._suggestions: list[tuple[str, str, str]] = []
-        # Delay set_parent() until the entry is realized and focused. Attaching a
-        # Gtk.Popover to an unrealized widget makes Wayland create a popup surface
-        # without a configure event, which breaks rendering and emits GDK warnings.
-        self.popover: Any = None
         self.listbox = Gtk.ListBox()
         self.listbox.set_activate_on_single_click(True)
+        self.listbox.set_focusable(False)
         self.listbox.connect("row-activated", self._on_row_activated)
         self._scroll = Gtk.ScrolledWindow()
         self._scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self._scroll.set_min_content_height(120)
         self._scroll.set_max_content_height(280)
-        self._scroll.set_size_request(480, -1)
+        self._scroll.set_focusable(False)
         self._scroll.set_child(self.listbox)
+        # An inline panel avoids native Wayland popup surfaces, which can be drawn
+        # before the compositor configures them and emit GdkWaylandPopup warnings.
+        self.panel = Gtk.Frame()
+        self.panel.set_child(self._scroll)
+        self.panel.set_margin_top(2)
+        self.panel.set_margin_bottom(2)
+        self.panel.set_visible(False)
+        parent = entry.get_parent()
+        if parent is not None:
+            if hasattr(parent, "insert_child_after"):
+                parent.insert_child_after(self.panel, entry)
+            else:
+                parent.append(self.panel)
         key_controller = Gtk.EventControllerKey()
         key_controller.connect("key-pressed", self._on_key_pressed)
         entry.add_controller(key_controller)
+        focus_controller = Gtk.EventControllerFocus()
+        focus_controller.connect("enter", self._on_focus_enter)
+        focus_controller.connect("leave", self._on_focus_leave)
+        entry.add_controller(focus_controller)
         entry.connect("changed", self._on_entry_changed)
         entry.connect("notify::cursor-position", self._on_cursor_moved)
-        entry.connect("notify::has-focus", self._on_focus_changed)
-
-    def _ensure_popover(self) -> Any:
-        if self.popover is None:
-            popover = Gtk.Popover()
-            popover.set_parent(self.entry)
-            popover.set_has_arrow(False)
-            popover.set_autohide(False)
-            popover.set_child(self._scroll)
-            self.popover = popover
-        return self.popover
 
     def close(self) -> None:
-        """Tear down the popup surface before its parent window is destroyed."""
+        """Hide the inline list before its parent window is destroyed."""
         self._hide()
-        if self.popover is not None:
-            self.popover.unparent()
-            self.popover = None
+
+    def _on_focus_enter(self, _controller: Any) -> None:
+        self._focused = True
+        if not self._applying:
+            self._update_suggestions()
+
+    def _on_focus_leave(self, _controller: Any) -> None:
+        self._focused = False
+        self._hide()
 
     def _on_entry_changed(self, _entry: Any) -> None:
         if not self._applying:
@@ -957,12 +968,9 @@ class TagAutocomplete:
         if not self._applying:
             self._update_suggestions()
 
-    def _on_focus_changed(self, entry: Any, _param: Any) -> None:
-        if entry.has_focus() and not self._applying:
-            self._update_suggestions()
-
     def _update_suggestions(self) -> None:
-        if not self.entry.has_focus():
+        if not self._focused:
+            self._hide()
             return
         text = self.entry.get_text()
         cursor = self.entry.get_position()
@@ -983,9 +991,7 @@ class TagAutocomplete:
         self._context = context
         self._suggestions = suggestions
         self._rebuild_rows()
-        popover = self._ensure_popover()
-        if not popover.get_visible():
-            popover.popup()
+        self.panel.set_visible(True)
 
     def _rebuild_rows(self) -> None:
         child = self.listbox.get_first_child()
@@ -995,6 +1001,7 @@ class TagAutocomplete:
             child = next_child
         for index, (kind, value, japanese) in enumerate(self._suggestions):
             row = Gtk.ListBoxRow()
+            row.set_focusable(False)
             box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             box.set_margin_top(4)
             box.set_margin_bottom(4)
@@ -1007,9 +1014,13 @@ class TagAutocomplete:
             else:
                 primary = f"<{value}>"
             label_en = Gtk.Label(label=primary, xalign=0)
+            label_en.set_max_width_chars(22)
+            label_en.set_ellipsize(Pango.EllipsizeMode.END)
             label_ja = Gtk.Label(label=japanese, xalign=0)
             label_ja.add_css_class("dim-label")
             label_ja.set_hexpand(True)
+            label_ja.set_max_width_chars(22)
+            label_ja.set_ellipsize(Pango.EllipsizeMode.END)
             box.append(label_en)
             box.append(label_ja)
             row.set_child(box)
@@ -1028,7 +1039,7 @@ class TagAutocomplete:
         self.listbox.select_row(self.listbox.get_row_at_index((index + delta) % count))
 
     def _on_key_pressed(self, _controller: Any, keyval: int, _keycode: int, _state: Any) -> bool:
-        if self.popover is None or not self.popover.get_visible():
+        if not self.panel.get_visible():
             return False
         if keyval == Gdk.KEY_Down:
             self._move_selection(1)
@@ -1072,8 +1083,7 @@ class TagAutocomplete:
     def _hide(self) -> None:
         self._context = None
         self._suggestions = []
-        if self.popover is not None and self.popover.get_visible():
-            self.popover.popdown()
+        self.panel.set_visible(False)
 
 
 @dataclass(frozen=True)
