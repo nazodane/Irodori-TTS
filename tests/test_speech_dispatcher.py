@@ -2155,6 +2155,22 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertEqual(len(reader_app.search_scoped_tags("")), 7)
         self.assertEqual(reader_app.search_scoped_tags("unknown"), [])
 
+    def test_tag_catalog_search_orders_tiers_and_maps_font_styles(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        catalog = (
+            reader_app.TagEntry("cheerful", 1, "明るい"),
+            reader_app.TagEntry("cheery", 2, "陽気な"),
+            reader_app.TagEntry("cheer", 3, "応援"),
+        )
+        results = reader_app.search_tag_catalog(catalog, "cheer")
+        self.assertEqual([entry.tag for entry in results], ["cheerful", "cheery", "cheer"])
+        self.assertEqual([entry.tier for entry in results], [1, 2, 3])
+        self.assertEqual(reader_app.tag_tier_font_style(1), (True, False))
+        self.assertEqual(reader_app.tag_tier_font_style(2), (False, False))
+        self.assertEqual(reader_app.tag_tier_font_style(3), (False, True))
+        self.assertEqual(reader_app.tag_tier_font_style(None), (False, False))
+
     def test_apply_tag_completion_closes_brackets_and_scopes(self) -> None:
         from speech_dispatcher import app as reader_app
 

@@ -791,7 +791,7 @@ def _tag_entry_rank(entry: TagEntry, query: str) -> int | None:
 def search_tag_catalog(
     catalog: Sequence[TagEntry], query: str, *, limit: int = 50
 ) -> list[TagEntry]:
-    """Return tags matching English or Japanese text, best and most frequent first."""
+    """Return matching tags, most frequent tier first, then best match within the tier."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError(f"limit must be a positive integer, got {limit!r}")
     normalized = query.strip().casefold()
@@ -800,10 +800,19 @@ def search_tag_catalog(
         rank = _tag_entry_rank(entry, normalized)
         if rank is None:
             continue
-        sort_key = (rank, entry.tier, len(entry.tag), entry.tag.casefold())
+        sort_key = (entry.tier, rank, len(entry.tag), entry.tag.casefold())
         ranked.append((sort_key, entry))
     ranked.sort(key=lambda item: item[0])
     return [entry for _key, entry in ranked[:limit]]
+
+
+def tag_tier_font_style(tier: int | None) -> tuple[bool, bool]:
+    """Return (bold, italic) so each catalog tier has a distinct font style."""
+    if tier == 1:
+        return (True, False)
+    if tier == 3:
+        return (False, True)
+    return (False, False)
 
 
 def search_scoped_tags(query: str, *, limit: int = 20) -> list[ScopedTagSuggestion]:
@@ -913,7 +922,7 @@ class TagAutocomplete:
         self._applying = False
         self._focused = False
         self._context: TagCompletionContext | None = None
-        self._suggestions: list[tuple[str, str, str]] = []
+        self._suggestions: list[tuple[str, str, str, int | None]] = []
         self.listbox = Gtk.ListBox()
         self.listbox.set_activate_on_single_click(True)
         self.listbox.set_focusable(False)
@@ -978,13 +987,13 @@ class TagAutocomplete:
         if context is None or cursor != context.replace_end:
             self._hide()
             return
-        suggestions: list[tuple[str, str, str]] = []
+        suggestions: list[tuple[str, str, str, int | None]] = []
         if context.kind == "bracket":
             for entry in search_tag_catalog(self.catalog, context.query):
-                suggestions.append(("bracket", entry.tag, entry.japanese))
+                suggestions.append(("bracket", entry.tag, entry.japanese, entry.tier))
         else:
             for scoped in search_scoped_tags(context.query):
-                suggestions.append((context.kind, scoped.name, scoped.japanese))
+                suggestions.append((context.kind, scoped.name, scoped.japanese, None))
         if not suggestions:
             self._hide()
             return
@@ -999,7 +1008,7 @@ class TagAutocomplete:
             next_child = child.get_next_sibling()
             self.listbox.remove(child)
             child = next_child
-        for index, (kind, value, japanese) in enumerate(self._suggestions):
+        for index, (kind, value, japanese, tier) in enumerate(self._suggestions):
             row = Gtk.ListBoxRow()
             row.set_focusable(False)
             box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1013,6 +1022,7 @@ class TagAutocomplete:
                 primary = f"</{value}>"
             else:
                 primary = f"<{value}>"
+            bold, italic = tag_tier_font_style(tier)
             label_en = Gtk.Label(label=primary, xalign=0)
             label_en.set_max_width_chars(22)
             label_en.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1021,6 +1031,14 @@ class TagAutocomplete:
             label_ja.set_hexpand(True)
             label_ja.set_max_width_chars(22)
             label_ja.set_ellipsize(Pango.EllipsizeMode.END)
+            if bold or italic:
+                for label in (label_en, label_ja):
+                    attrs = Pango.AttrList()
+                    if bold:
+                        attrs.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+                    if italic:
+                        attrs.insert(Pango.attr_style_new(Pango.Style.ITALIC))
+                    label.set_attributes(attrs)
             box.append(label_en)
             box.append(label_ja)
             row.set_child(box)
@@ -1068,7 +1086,7 @@ class TagAutocomplete:
     def _accept(self, index: int) -> None:
         if self._context is None or not 0 <= index < len(self._suggestions):
             return
-        _kind, value, _japanese = self._suggestions[index]
+        _kind, value, _japanese, _tier = self._suggestions[index]
         result = apply_tag_completion(
             self.entry.get_text(), self.entry.get_position(), value, self._context
         )
