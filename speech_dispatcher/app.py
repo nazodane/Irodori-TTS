@@ -912,26 +912,42 @@ class TagAutocomplete:
         self._applying = False
         self._context: TagCompletionContext | None = None
         self._suggestions: list[tuple[str, str, str]] = []
-        self.popover = Gtk.Popover()
-        self.popover.set_parent(entry)
-        self.popover.set_has_arrow(False)
-        self.popover.set_autohide(False)
+        # Delay set_parent() until the entry is realized and focused. Attaching a
+        # Gtk.Popover to an unrealized widget makes Wayland create a popup surface
+        # without a configure event, which breaks rendering and emits GDK warnings.
+        self.popover: Any = None
         self.listbox = Gtk.ListBox()
         self.listbox.set_activate_on_single_click(True)
         self.listbox.connect("row-activated", self._on_row_activated)
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_height(120)
-        scroll.set_max_content_height(280)
-        scroll.set_size_request(480, -1)
-        scroll.set_child(self.listbox)
-        self.popover.set_child(scroll)
+        self._scroll = Gtk.ScrolledWindow()
+        self._scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._scroll.set_min_content_height(120)
+        self._scroll.set_max_content_height(280)
+        self._scroll.set_size_request(480, -1)
+        self._scroll.set_child(self.listbox)
         key_controller = Gtk.EventControllerKey()
         key_controller.connect("key-pressed", self._on_key_pressed)
         entry.add_controller(key_controller)
         entry.connect("changed", self._on_entry_changed)
         entry.connect("notify::cursor-position", self._on_cursor_moved)
         entry.connect("notify::has-focus", self._on_focus_changed)
+
+    def _ensure_popover(self) -> Any:
+        if self.popover is None:
+            popover = Gtk.Popover()
+            popover.set_parent(self.entry)
+            popover.set_has_arrow(False)
+            popover.set_autohide(False)
+            popover.set_child(self._scroll)
+            self.popover = popover
+        return self.popover
+
+    def close(self) -> None:
+        """Tear down the popup surface before its parent window is destroyed."""
+        self._hide()
+        if self.popover is not None:
+            self.popover.unparent()
+            self.popover = None
 
     def _on_entry_changed(self, _entry: Any) -> None:
         if not self._applying:
@@ -967,8 +983,9 @@ class TagAutocomplete:
         self._context = context
         self._suggestions = suggestions
         self._rebuild_rows()
-        if not self.popover.get_visible():
-            self.popover.popup()
+        popover = self._ensure_popover()
+        if not popover.get_visible():
+            popover.popup()
 
     def _rebuild_rows(self) -> None:
         child = self.listbox.get_first_child()
@@ -1011,7 +1028,7 @@ class TagAutocomplete:
         self.listbox.select_row(self.listbox.get_row_at_index((index + delta) % count))
 
     def _on_key_pressed(self, _controller: Any, keyval: int, _keycode: int, _state: Any) -> bool:
-        if not self.popover.get_visible():
+        if self.popover is None or not self.popover.get_visible():
             return False
         if keyval == Gdk.KEY_Down:
             self._move_selection(1)
@@ -1055,7 +1072,7 @@ class TagAutocomplete:
     def _hide(self) -> None:
         self._context = None
         self._suggestions = []
-        if self.popover.get_visible():
+        if self.popover is not None and self.popover.get_visible():
             self.popover.popdown()
 
 
@@ -3418,6 +3435,8 @@ class ReaderWindow(_WindowBase):
 
     def on_close(self, _window: Any) -> bool:
         self._closing = True
+        for autocomplete in self._tag_autocompletes:
+            autocomplete.close()
         self._save_reader_state()
         self._close_client()
         return False
