@@ -1581,6 +1581,13 @@ def _ssip_range(value: str) -> int:
     return parsed
 
 
+def sidebar_toggle_icon(sidebar_visible: bool) -> tuple[str, str]:
+    """Return the sidebar toggle icon and tooltip for the current visibility."""
+    if sidebar_visible:
+        return "sidebar-hide-symbolic", "サイドバーを非表示"
+    return "sidebar-show-symbolic", "サイドバーを表示"
+
+
 class ReaderWindow(_WindowBase):
     def __init__(self, app: Any, options: argparse.Namespace | None = None) -> None:
         super().__init__(application=app, title=APP_TITLE)
@@ -1669,10 +1676,18 @@ class ReaderWindow(_WindowBase):
         root.set_vexpand(True)
         window_box.append(root)
 
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        root.append(title_row)
         title = Gtk.Label(label=APP_TITLE)
         title.add_css_class("title-2")
         title.set_xalign(0)
-        root.append(title)
+        title.set_hexpand(True)
+        title_row.append(title)
+        self.sidebar_toggle_button = Gtk.Button.new_from_icon_name(sidebar_toggle_icon(True)[0])
+        self.sidebar_toggle_button.set_tooltip_text(sidebar_toggle_icon(True)[1])
+        self.sidebar_toggle_button.connect("clicked", self.on_sidebar_toggle)
+        title_row.append(self.sidebar_toggle_button)
+        self._sidebar_visible = True
 
         self.example_paths = list_example_texts()
         text_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1794,13 +1809,14 @@ class ReaderWindow(_WindowBase):
         self.status.set_selectable(True)
         root.append(self.status)
 
-        window_box.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        service_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        service_panel.set_size_request(380, -1)
-        window_box.append(service_panel)
+        self.sidebar_separator = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        window_box.append(self.sidebar_separator)
+        self.service_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.service_panel.set_size_request(380, -1)
+        window_box.append(self.service_panel)
 
-        self._build_setup_controls(service_panel)
-        service_panel.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        self._build_setup_controls(self.service_panel)
+        self.service_panel.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
         # The service/log sidebar scrolls independently; the main reader column
         # stays fixed and never gains a page scrollbar.
@@ -1808,7 +1824,7 @@ class ReaderWindow(_WindowBase):
         self.service_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.service_scroll.set_hexpand(True)
         self.service_scroll.set_vexpand(True)
-        service_panel.append(self.service_scroll)
+        self.service_panel.append(self.service_scroll)
         service_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.service_content = service_content
         self.service_scroll.set_child(service_content)
@@ -2023,15 +2039,19 @@ class ReaderWindow(_WindowBase):
             self._server_config_widgets[key] = check
         self._append_config_entry(global_box, "warmup_text", "warmup_text")
 
-        voice_heading = Gtk.Label(label="音源プロファイル", xalign=0)
-        voice_heading.add_css_class("heading")
-        box.append(voice_heading)
-        self._append_config_dropdown(box, "voice_selector", "編集する音源", ["（未読込）"])
+        voices_expander = Gtk.Expander(label="音源プロファイル")
+        voices_expander.set_expanded(True)
+        box.append(voices_expander)
+        voice_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        voice_box.set_margin_top(8)
+        voices_expander.set_child(voice_box)
+        self._server_config_widgets["voices_expander"] = voices_expander
+        self._append_config_dropdown(voice_box, "voice_selector", "編集する音源", ["（未読込）"])
         self._server_config_widgets["voice_selector"].connect(
             "notify::selected", self.on_server_config_voice_changed
         )
         add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        box.append(add_row)
+        voice_box.append(add_row)
         new_voice = Gtk.Entry()
         new_voice.set_placeholder_text("新しい音源名")
         new_voice.set_hexpand(True)
@@ -2043,15 +2063,15 @@ class ReaderWindow(_WindowBase):
         delete_button = Gtk.Button(label="削除")
         delete_button.connect("clicked", self.on_server_config_voice_delete)
         add_row.append(delete_button)
-        self._append_config_entry(box, "voice_ref_wav", "ref_wav（参照 WAV）")
-        self._append_config_text_view(box, "voice_voice_caption", "voice_caption")
-        self._append_config_text_view(box, "voice_style_caption", "style_caption")
-        self._append_config_entry(box, "voice_text_prefix", "text_prefix")
-        self._append_config_entry(box, "voice_text_suffix", "text_suffix")
-        self._append_config_entry(box, "voice_duration_scale", "duration_scale")
-        self._append_config_entry(box, "voice_seed", "seed（空欄で未指定）")
+        self._append_config_entry(voice_box, "voice_ref_wav", "ref_wav（参照 WAV）")
+        self._append_config_text_view(voice_box, "voice_voice_caption", "voice_caption")
+        self._append_config_text_view(voice_box, "voice_style_caption", "style_caption")
+        self._append_config_entry(voice_box, "voice_text_prefix", "text_prefix")
+        self._append_config_entry(voice_box, "voice_text_suffix", "text_suffix")
+        self._append_config_entry(voice_box, "voice_duration_scale", "duration_scale")
+        self._append_config_entry(voice_box, "voice_seed", "seed（空欄で未指定）")
         eval_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        box.append(eval_row)
+        voice_box.append(eval_row)
         reference_eval_button = Gtk.Button(label="参照音源を評価")
         reference_eval_button.set_hexpand(True)
         reference_eval_button.connect(
@@ -2069,7 +2089,7 @@ class ReaderWindow(_WindowBase):
         eval_status = Gtk.Label(label="", xalign=0)
         eval_status.set_wrap(True)
         eval_status.set_selectable(True)
-        box.append(eval_status)
+        voice_box.append(eval_status)
         self._server_config_widgets["eval_status"] = eval_status
         note = Gtk.Label(
             label=(
@@ -2080,7 +2100,7 @@ class ReaderWindow(_WindowBase):
         )
         note.add_css_class("dim-label")
         note.set_wrap(True)
-        box.append(note)
+        voice_box.append(note)
         self._reload_server_config()
 
     def _set_server_config_status(self, text: str, *, error: bool = False) -> None:
@@ -2931,6 +2951,17 @@ class ReaderWindow(_WindowBase):
         controller = Gtk.EventControllerKey()
         controller.connect("key-pressed", self.on_key_pressed)
         self.add_controller(controller)
+
+    def on_sidebar_toggle(self, _button: Any) -> None:
+        self._set_sidebar_visible(not self._sidebar_visible)
+
+    def _set_sidebar_visible(self, visible: bool) -> None:
+        self._sidebar_visible = visible
+        self.sidebar_separator.set_visible(visible)
+        self.service_panel.set_visible(visible)
+        icon_name, tooltip = sidebar_toggle_icon(visible)
+        self.sidebar_toggle_button.set_icon_name(icon_name)
+        self.sidebar_toggle_button.set_tooltip_text(tooltip)
 
     def _update_scale_label(self, scale: Any, value_label: Any) -> None:
         value = int(round(scale.get_value()))

@@ -2047,6 +2047,59 @@ class ReaderAppHelperTests(unittest.TestCase):
         )
         self.assertEqual(reader_app.format_voice_label(("plain", None, None)), "plain")
 
+    def test_sidebar_toggle_visibility_and_icon(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        self.assertEqual(
+            reader_app.sidebar_toggle_icon(True),
+            ("sidebar-hide-symbolic", "サイドバーを非表示"),
+        )
+        self.assertEqual(
+            reader_app.sidebar_toggle_icon(False),
+            ("sidebar-show-symbolic", "サイドバーを表示"),
+        )
+
+        class _Widget:
+            def __init__(self) -> None:
+                self.visible = True
+
+            def set_visible(self, visible: bool) -> None:
+                self.visible = visible
+
+        class _Button:
+            def __init__(self) -> None:
+                self.icon_name = ""
+                self.tooltip = ""
+
+            def set_icon_name(self, name: str) -> None:
+                self.icon_name = name
+
+            def set_tooltip_text(self, text: str) -> None:
+                self.tooltip = text
+
+        owner = SimpleNamespace(
+            _sidebar_visible=True,
+            sidebar_separator=_Widget(),
+            service_panel=_Widget(),
+            sidebar_toggle_button=_Button(),
+        )
+        owner._set_sidebar_visible = lambda visible: reader_app.ReaderWindow._set_sidebar_visible(
+            owner, visible
+        )
+        reader_app.ReaderWindow.on_sidebar_toggle(owner, None)
+        self.assertFalse(owner._sidebar_visible)
+        self.assertFalse(owner.sidebar_separator.visible)
+        self.assertFalse(owner.service_panel.visible)
+        self.assertEqual(owner.sidebar_toggle_button.icon_name, "sidebar-show-symbolic")
+        self.assertEqual(owner.sidebar_toggle_button.tooltip, "サイドバーを表示")
+
+        reader_app.ReaderWindow.on_sidebar_toggle(owner, None)
+        self.assertTrue(owner._sidebar_visible)
+        self.assertTrue(owner.sidebar_separator.visible)
+        self.assertTrue(owner.service_panel.visible)
+        self.assertEqual(owner.sidebar_toggle_button.icon_name, "sidebar-hide-symbolic")
+        self.assertEqual(owner.sidebar_toggle_button.tooltip, "サイドバーを非表示")
+
     def test_dedupe_voices_keeps_discovery_order(self) -> None:
         from speech_dispatcher import app as reader_app
 
