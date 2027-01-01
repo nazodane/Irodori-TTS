@@ -94,11 +94,47 @@
       "text_prefix": "[animated, conversational]",
       "duration_scale": 0.94
     },
+    "little_boy": {
+      "ref_wav": "voices/little_boy.wav",
+      "style_caption": "An adorable, innocent, playful little child's delivery with high youthful energy, bouncy rhythm, and crisp articulation.",
+      "text_prefix": "[cheerful, playful]",
+      "duration_scale": 0.96
+    },
+    "calm_boy": {
+      "ref_wav": "voices/calm_boy.wav",
+      "style_caption": "A clean, polite, kind young boy's delivery with natural gentle inflection, smooth tone, and clear articulation.",
+      "text_prefix": "[gentle, reassuring]",
+      "duration_scale": 1.0
+    },
+    "cool_boy": {
+      "ref_wav": "voices/cool_boy.wav",
+      "style_caption": "A cool, composed, slightly mature boy's delivery with restrained confidence and crisp articulation.",
+      "text_prefix": "[calm, composed]",
+      "duration_scale": 0.97
+    },
     "boy": {
       "ref_wav": "voices/boy.wav",
       "style_caption": "明るく前向きで、生き生きとした少年の話し方。弾むリズムとはっきりした発音で元気に話す。",
       "text_prefix": "[cheerful, energetic]",
       "duration_scale": 0.93
+    },
+    "little_girl": {
+      "ref_wav": "voices/little_girl.wav",
+      "style_caption": "An adorable, innocent, joyful little child's delivery with sweet bouncy intonation and clear cute diction.",
+      "text_prefix": "[cheerful, smiling tone]",
+      "duration_scale": 0.98
+    },
+    "calm_girl": {
+      "ref_wav": "voices/calm_girl.wav",
+      "style_caption": "優しく穏やかでありながら、微笑みと豊かな抑揚を帯びた魅力的な少女の語り口。自然で生き生きした発音で丁寧に話す。",
+      "text_prefix": "[gentle, smiling tone]",
+      "duration_scale": 1.0
+    },
+    "energetic_girl": {
+      "ref_wav": "voices/energetic_girl.wav",
+      "style_caption": "弾けるようなハイテンションで、思いっきり明るく元気な少女の話し方。少し速めの軽快なテンポ、大きな声とハリ、豊かな抑揚ではきはきと勢いよく話す。",
+      "text_prefix": "[cheerful and enthusiastic]",
+      "duration_scale": 0.86
     },
     "girl": {
       "ref_wav": "voices/girl.wav",

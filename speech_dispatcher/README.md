@@ -132,7 +132,13 @@ spd-say -o irodori -i -30 "少し小さめの音量で話します。"
 | `bright_male` | `male3` | 爽やかで勢いのある若手主人公系 |
 | `news_male` | `male1` | 知的で精悍な執事・指揮官系 |
 | `elder_male` | `male2` | 渋みと気品のある師匠・老紳士系 |
+| `little_boy` | `child_male` | 幼く元気で無邪気な小さな男の子 |
+| `calm_boy` | `child_male` | おとなしく優しい美少年系 |
+| `cool_boy` | `child_male` | クールで少し大人びた年上少年系 |
 | `boy` | `child_male` | 明るく元気な少年系 |
+| `little_girl` | `child_female` | 幼くて可愛い小さな女の子 |
+| `calm_girl` | `child_female` | おっとり優しい透明感のある少女 |
+| `energetic_girl` | `child_female` | 元気いっぱいで活発な少女 |
 | `girl` | `child_female` | 透明感たっぷりの可愛い少女・妹系 |
 
 ※既に `~/.config/irodori-tts-spd/config.json` がある状態でプリセットを更新する場合、`install.sh` は既存 `config.json` と既存 `voices/*.wav` を上書きしないため、`./speech_dispatcher/install.sh --reset` を実行してからデーモンと Speech Dispatcher を再起動してください（手動で `config.example.json` と `voices/*.wav` をコピーしても同じです）。
