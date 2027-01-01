@@ -15,6 +15,7 @@ import csv
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -1150,6 +1151,35 @@ SETUP_ACTION_ARGS = {
     "reset": ("--systemd", "--reset"),
     "uninstall": ("--uninstall",),
 }
+SETUP_INSTALL_STATE_CURRENT = "current"
+SETUP_INSTALL_STATE_UPDATE = "update"
+SETUP_INSTALL_STATE_NOT_INSTALLED = "not_installed"
+SETUP_INSTALL_STATES = frozenset(
+    {
+        SETUP_INSTALL_STATE_CURRENT,
+        SETUP_INSTALL_STATE_UPDATE,
+        SETUP_INSTALL_STATE_NOT_INSTALLED,
+    }
+)
+
+
+def setup_install_button_state(state: str) -> tuple[str, bool, bool]:
+    """Return install label, install sensitivity, and uninstall sensitivity."""
+    if state == SETUP_INSTALL_STATE_CURRENT:
+        return "インストール済", False, True
+    if state == SETUP_INSTALL_STATE_UPDATE:
+        return "アップデート", True, True
+    if state == SETUP_INSTALL_STATE_NOT_INSTALLED:
+        return "インストール", True, False
+    raise ValueError(f"Unknown setup install state: {state!r}")
+
+
+def setup_action_label(action: str, install_state: str | None) -> str:
+    """Return the status label for an action, using アップデート for install updates."""
+    if action == "install" and install_state == SETUP_INSTALL_STATE_UPDATE:
+        return "アップデート"
+    return SETUP_ACTION_LABELS[action]
+
 
 ACTIVE_STATE_LABELS = {
     "active": "稼働中",
@@ -1340,6 +1370,90 @@ def query_service_logs(
 def install_script_path() -> Path:
     """Return the installer bundled next to the reader window."""
     return Path(__file__).resolve().parent / "install.sh"
+
+
+def _xdg_config_home() -> Path:
+    value = os.environ.get("XDG_CONFIG_HOME")
+    return Path(value).expanduser() if value else Path.home() / ".config"
+
+
+def _shell_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _resolved_python_bin(python_bin: str | None = None) -> str:
+    requested = python_bin or os.environ.get("PYTHON_BIN") or sys.executable
+    resolved = shutil.which(requested)
+    return resolved if resolved is not None else requested
+
+
+def expected_setup_files(
+    *,
+    script_path: Path | None = None,
+    python_bin: str | None = None,
+) -> dict[Path, str]:
+    """Return the files install.sh --systemd would write for the current checkout."""
+    script = (Path(script_path) if script_path is not None else install_script_path()).resolve()
+    source_dir = script.parent
+    repo_root = source_dir.parent
+    xdg = _xdg_config_home()
+    modules_dir = xdg / "speech-dispatcher" / "modules"
+    irodori_dir = xdg / "irodori-tts-spd"
+    unit_path = xdg / "systemd" / "user" / "irodori-tts-spd.service"
+
+    python = _resolved_python_bin(python_bin)
+    module_script = source_dir / "sd_irodori.py"
+    launcher = (
+        "#!/bin/sh\n"
+        f"exec {_shell_single_quote(python)} {_shell_single_quote(str(module_script))} "
+        '"$@"\n'
+    )
+    conf = (source_dir / "irodori.conf").read_text(encoding="utf-8")
+    unit_template = (source_dir / "irodori-tts-spd.service").read_text(encoding="utf-8")
+    unit = (
+        unit_template.replace("__PYTHON__", python)
+        .replace("__REPO_ROOT__", str(repo_root))
+        .replace("__CONFIG_PATH__", str(irodori_dir / "config.json"))
+    )
+    return {
+        modules_dir / "sd_irodori": launcher,
+        modules_dir / "irodori.conf": conf,
+        unit_path: unit,
+    }
+
+
+def detect_setup_install_state(
+    *,
+    script_path: Path | None = None,
+    python_bin: str | None = None,
+) -> str:
+    """Classify the user install as current, update available, or not installed."""
+    script = (Path(script_path) if script_path is not None else install_script_path()).resolve()
+    source_dir = script.parent
+    xdg = _xdg_config_home()
+    irodori_dir = xdg / "irodori-tts-spd"
+    expected = expected_setup_files(script_path=script, python_bin=python_bin)
+    module_files = (
+        xdg / "speech-dispatcher" / "modules" / "sd_irodori",
+        xdg / "speech-dispatcher" / "modules" / "irodori.conf",
+        xdg / "systemd" / "user" / "irodori-tts-spd.service",
+    )
+    if not any(path.exists() for path in module_files):
+        return SETUP_INSTALL_STATE_NOT_INSTALLED
+    for path, content in expected.items():
+        try:
+            if path.read_text(encoding="utf-8") != content:
+                return SETUP_INSTALL_STATE_UPDATE
+        except OSError:
+            return SETUP_INSTALL_STATE_UPDATE
+    if not (irodori_dir / "config.json").is_file():
+        return SETUP_INSTALL_STATE_UPDATE
+    source_voices = source_dir / "voices"
+    if source_voices.is_dir():
+        for wav in source_voices.glob("*.wav"):
+            if not (irodori_dir / "voices" / wav.name).is_file():
+                return SETUP_INSTALL_STATE_UPDATE
+    return SETUP_INSTALL_STATE_CURRENT
 
 
 def build_setup_command(action: str, *, script_path: Path | None = None) -> list[str]:
@@ -1646,6 +1760,8 @@ class ReaderWindow(_WindowBase):
         self._service_widgets: dict[str, dict[str, Any]] = {}
         self._setup_busy = False
         self._setup_widgets: dict[str, Any] = {}
+        self._setup_install_state: str | None = None
+        self._setup_state_check_generation = 0
         self._connect_in_progress = False
         self._connect_pending = False
         self._connect_generation = 0
@@ -1842,6 +1958,7 @@ class ReaderWindow(_WindowBase):
         self._install_shortcuts()
         self.connect_dispatcher()
         self.refresh_services()
+        self._refresh_setup_install_state_async()
 
     # ------------------------------------------------------------------ UI helpers
 
@@ -2527,8 +2644,70 @@ class ReaderWindow(_WindowBase):
         self._setup_widgets = {"buttons": buttons, "status": status_label}
 
     def _set_setup_buttons_sensitive(self, enabled: bool) -> None:
-        for button in self._setup_widgets.get("buttons", {}).values():
-            button.set_sensitive(enabled)
+        buttons = self._setup_widgets.get("buttons", {})
+        if not enabled:
+            for button in buttons.values():
+                button.set_sensitive(False)
+            return
+        if self._setup_install_state is None:
+            for button in buttons.values():
+                button.set_sensitive(True)
+            return
+        self._apply_setup_install_state()
+
+    def _apply_setup_install_state(self) -> None:
+        state = self._setup_install_state
+        buttons = self._setup_widgets.get("buttons", {})
+        if state not in SETUP_INSTALL_STATES or not buttons:
+            return
+        install_label, install_sensitive, uninstall_sensitive = setup_install_button_state(state)
+        if "install" in buttons:
+            buttons["install"].set_label(install_label)
+            buttons["install"].set_sensitive(install_sensitive and not self._setup_busy)
+        if "reset" in buttons:
+            buttons["reset"].set_sensitive(not self._setup_busy)
+        if "uninstall" in buttons:
+            buttons["uninstall"].set_sensitive(uninstall_sensitive and not self._setup_busy)
+
+    def _refresh_setup_install_state_async(self) -> None:
+        self._setup_state_check_generation += 1
+        generation = self._setup_state_check_generation
+        thread = threading.Thread(
+            target=self._setup_state_worker,
+            args=(generation,),
+            name="speech-setup-state",
+            daemon=True,
+        )
+        thread.start()
+
+    def _setup_state_worker(self, generation: int) -> None:
+        state: str | None = None
+        error: str | None = None
+        try:
+            state = detect_setup_install_state()
+        except Exception as exc:
+            error = str(exc)
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._setup_state_done, generation, state, error)
+
+    def _setup_state_done(
+        self,
+        generation: int,
+        state: str | None,
+        error: str | None,
+    ) -> bool:
+        if self._closing or generation != self._setup_state_check_generation:
+            return False
+        if error is not None or state not in SETUP_INSTALL_STATES:
+            if error:
+                print(
+                    f"speech_dispatcher/app.py: インストール状態を判定できません: {error}",
+                    file=sys.stderr,
+                )
+            return False
+        self._setup_install_state = state
+        self._apply_setup_install_state()
+        return False
 
     def _set_setup_status(self, text: str) -> None:
         status_label = self._setup_widgets.get("status")
@@ -2544,7 +2723,7 @@ class ReaderWindow(_WindowBase):
             return
         self._setup_busy = True
         self._set_setup_buttons_sensitive(False)
-        label = SETUP_ACTION_LABELS[action]
+        label = setup_action_label(action, getattr(self, "_setup_install_state", None))
         self._set_setup_status(f"{label}を実行中…")
         self._set_status(f"{label}を実行しています…")
         thread = threading.Thread(
@@ -2575,7 +2754,7 @@ class ReaderWindow(_WindowBase):
             return False
         self._setup_busy = False
         self._set_setup_buttons_sensitive(True)
-        label = SETUP_ACTION_LABELS[action]
+        label = setup_action_label(action, getattr(self, "_setup_install_state", None))
         status_label = self._setup_widgets.get("status")
         if status_label is not None:
             status_label.set_tooltip_text((output or "").strip() or None)
@@ -2585,7 +2764,7 @@ class ReaderWindow(_WindowBase):
             self._set_status(message)
             return False
         if action == "install":
-            message = "インストールが完了しました。必要に応じてサービスを起動してください。"
+            message = f"{label}が完了しました。必要に応じてサービスを起動してください。"
         elif action == "reset":
             message = "標準設定へ戻しました。Irodori-TTS デーモンを再起動すると反映されます。"
         else:
@@ -2593,6 +2772,9 @@ class ReaderWindow(_WindowBase):
         self._set_setup_status(message)
         self._set_status(message)
         self.refresh_services()
+        refresh_state = getattr(self, "_refresh_setup_install_state_async", None)
+        if refresh_state is not None:
+            refresh_state()
         return False
 
     def _build_service_controls(self, container: Any) -> None:

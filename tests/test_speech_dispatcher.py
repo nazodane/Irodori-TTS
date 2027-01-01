@@ -2494,6 +2494,149 @@ class ReaderAppHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid reader state file"):
                 reader_app.load_reader_state(path)
 
+    def test_setup_install_state_button_labels_and_sensitivities(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        self.assertEqual(
+            reader_app.setup_install_button_state(reader_app.SETUP_INSTALL_STATE_CURRENT),
+            ("インストール済", False, True),
+        )
+        self.assertEqual(
+            reader_app.setup_install_button_state(reader_app.SETUP_INSTALL_STATE_UPDATE),
+            ("アップデート", True, True),
+        )
+        self.assertEqual(
+            reader_app.setup_install_button_state(reader_app.SETUP_INSTALL_STATE_NOT_INSTALLED),
+            ("インストール", True, False),
+        )
+        self.assertEqual(
+            reader_app.setup_action_label("install", reader_app.SETUP_INSTALL_STATE_UPDATE),
+            "アップデート",
+        )
+        self.assertEqual(
+            reader_app.setup_action_label("install", reader_app.SETUP_INSTALL_STATE_CURRENT),
+            "インストール",
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown setup install state"):
+            reader_app.setup_install_button_state("bogus")
+
+    def test_detect_setup_install_state_matches_actual_installer(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        script = REPO_ROOT / "speech_dispatcher" / "install.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp) / "xdg"
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = str(xdg)
+            env["PYTHON_BIN"] = sys.executable
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+                self.assertEqual(
+                    reader_app.detect_setup_install_state(
+                        script_path=script, python_bin=sys.executable
+                    ),
+                    reader_app.SETUP_INSTALL_STATE_NOT_INSTALLED,
+                )
+                subprocess.run(
+                    ["bash", str(script), "--systemd"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    reader_app.detect_setup_install_state(
+                        script_path=script, python_bin=sys.executable
+                    ),
+                    reader_app.SETUP_INSTALL_STATE_CURRENT,
+                )
+                conf = xdg / "speech-dispatcher" / "modules" / "irodori.conf"
+                conf.write_text(conf.read_text(encoding="utf-8") + "# old\n", encoding="utf-8")
+                self.assertEqual(
+                    reader_app.detect_setup_install_state(
+                        script_path=script, python_bin=sys.executable
+                    ),
+                    reader_app.SETUP_INSTALL_STATE_UPDATE,
+                )
+                subprocess.run(
+                    ["bash", str(script), "--uninstall"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    reader_app.detect_setup_install_state(
+                        script_path=script, python_bin=sys.executable
+                    ),
+                    reader_app.SETUP_INSTALL_STATE_NOT_INSTALLED,
+                )
+
+    def test_setup_install_state_done_updates_buttons_and_ignores_stale_checks(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        class _Button:
+            def __init__(self) -> None:
+                self.label = ""
+                self.sensitive = True
+
+            def set_label(self, label: str) -> None:
+                self.label = label
+
+            def set_sensitive(self, sensitive: bool) -> None:
+                self.sensitive = sensitive
+
+        buttons = {name: _Button() for name in ("install", "reset", "uninstall")}
+        owner = SimpleNamespace(
+            _closing=False,
+            _setup_busy=False,
+            _setup_install_state=None,
+            _setup_state_check_generation=2,
+            _setup_widgets={"buttons": buttons},
+        )
+        owner._apply_setup_install_state = lambda: (
+            reader_app.ReaderWindow._apply_setup_install_state(owner)
+        )
+
+        reader_app.ReaderWindow._setup_state_done(owner, 1, "current", None)
+        self.assertIsNone(owner._setup_install_state)
+
+        reader_app.ReaderWindow._setup_state_done(
+            owner, 2, reader_app.SETUP_INSTALL_STATE_CURRENT, None
+        )
+        self.assertEqual(buttons["install"].label, "インストール済")
+        self.assertFalse(buttons["install"].sensitive)
+        self.assertTrue(buttons["reset"].sensitive)
+        self.assertTrue(buttons["uninstall"].sensitive)
+
+        reader_app.ReaderWindow._setup_state_done(
+            owner, 2, reader_app.SETUP_INSTALL_STATE_UPDATE, None
+        )
+        self.assertEqual(buttons["install"].label, "アップデート")
+        self.assertTrue(buttons["install"].sensitive)
+        self.assertTrue(buttons["uninstall"].sensitive)
+
+        reader_app.ReaderWindow._setup_state_done(
+            owner, 2, reader_app.SETUP_INSTALL_STATE_NOT_INSTALLED, None
+        )
+        self.assertEqual(buttons["install"].label, "インストール")
+        self.assertTrue(buttons["install"].sensitive)
+        self.assertFalse(buttons["uninstall"].sensitive)
+
+        with patch.object(
+            reader_app, "detect_setup_install_state", return_value="current"
+        ) as detect:
+            idle_calls: list[tuple[Any, ...]] = []
+            fake_glib = SimpleNamespace(
+                idle_add=lambda callback, *args: idle_calls.append((callback, *args))
+            )
+            worker_owner = SimpleNamespace(_closing=False, _setup_state_done=lambda *_args: None)
+            with patch.object(reader_app, "GLib", fake_glib):
+                reader_app.ReaderWindow._setup_state_worker(worker_owner, 5)
+        detect.assert_called_once_with()
+        self.assertEqual(len(idle_calls), 1)
+        self.assertIs(idle_calls[0][0], worker_owner._setup_state_done)
+        self.assertEqual(idle_calls[0][1:], (5, "current", None))
+
     def test_service_status_query_parses_and_formats_state(self) -> None:
         from speech_dispatcher import app as reader_app
 
