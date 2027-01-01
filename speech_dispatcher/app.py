@@ -1181,6 +1181,9 @@ def setup_action_label(action: str, install_state: str | None) -> str:
     return SETUP_ACTION_LABELS[action]
 
 
+SCREEN_READER_SCHEMA = "org.gnome.desktop.a11y.applications"
+SCREEN_READER_KEY = "screen-reader-enabled"
+
 ACTIVE_STATE_LABELS = {
     "active": "稼働中",
     "activating": "起動中",
@@ -1256,6 +1259,7 @@ def _run_command(
             "systemctl": "systemd が利用可能か確認してください。",
             "journalctl": "systemd の journal が利用可能か確認してください。",
             "bash": "bash が利用可能か確認してください。",
+            "gsettings": "GNOME の設定 (gsettings) が利用可能か確認してください。",
         }
         hint = hints.get(argv[0], f"{argv[0]} が利用可能か確認してください。")
         raise RuntimeError(f"{argv[0]} が見つかりません。{hint}") from exc
@@ -1337,6 +1341,66 @@ def run_service_action(
         runner=runner or subprocess.run,
         timeout=timeout,
     )
+
+
+def query_screen_reader_enabled(
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+) -> bool:
+    """Read the GNOME Screen Reader toggle through gsettings."""
+    output = _run_command(
+        ["gsettings", "get", SCREEN_READER_SCHEMA, SCREEN_READER_KEY],
+        runner=runner or subprocess.run,
+        timeout=timeout,
+    )
+    value = output.strip().lower()
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise RuntimeError(f"gsettings の出力を解析できません: {output!r}")
+
+
+def set_screen_reader_enabled(
+    enabled: bool,
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+) -> None:
+    """Set the same GSettings key as GNOME Settings' Screen Reader switch."""
+    if not isinstance(enabled, bool):
+        raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+    _run_command(
+        [
+            "gsettings",
+            "set",
+            SCREEN_READER_SCHEMA,
+            SCREEN_READER_KEY,
+            "true" if enabled else "false",
+        ],
+        runner=runner or subprocess.run,
+        timeout=timeout,
+    )
+
+
+def open_screen_reader_settings(*, popen: Callable[..., Any] | None = None) -> None:
+    """Open Orca's preferences, equivalent to GNOME Settings' Configure button."""
+    launch = popen or subprocess.Popen
+    try:
+        launch(
+            ["orca", "--setup"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "orca が見つかりません。GNOME のスクリーンリーダー (orca) をインストールしてください。"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"orca を起動できません: {exc}") from exc
 
 
 def query_service_logs(
@@ -1762,6 +1826,10 @@ class ReaderWindow(_WindowBase):
         self._setup_widgets: dict[str, Any] = {}
         self._setup_install_state: str | None = None
         self._setup_state_check_generation = 0
+        self._screen_reader_widgets: dict[str, Any] = {}
+        self._screen_reader_enabled: bool | None = None
+        self._screen_reader_busy = False
+        self._screen_reader_syncing = False
         self._connect_in_progress = False
         self._connect_pending = False
         self._connect_generation = 0
@@ -1951,6 +2019,8 @@ class ReaderWindow(_WindowBase):
         service_heading.set_xalign(0)
         service_content.append(service_heading)
         self._build_service_controls(service_content)
+        service_content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        self._build_screen_reader_controls(service_content)
 
         self.on_text_changed(self.text_view.get_buffer())
         self._set_connected(False)
@@ -1959,6 +2029,7 @@ class ReaderWindow(_WindowBase):
         self.connect_dispatcher()
         self.refresh_services()
         self._refresh_setup_install_state_async()
+        self.refresh_screen_reader()
 
     # ------------------------------------------------------------------ UI helpers
 
@@ -2880,6 +2951,184 @@ class ReaderWindow(_WindowBase):
                 "log_view": log_view,
                 **action_buttons,
             }
+
+    # ------------------------------------------------------------------ GNOME screen reader
+
+    def _build_screen_reader_controls(self, container: Any) -> None:
+        heading = Gtk.Label(label="GNOME スクリーンリーダー", xalign=0)
+        heading.add_css_class("heading")
+        container.append(heading)
+
+        switch_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        container.append(switch_row)
+        label = Gtk.Label(label="スクリーンリーダーを有効にする", xalign=0)
+        label.set_hexpand(True)
+        label.set_wrap(True)
+        switch_row.append(label)
+        switch = Gtk.Switch()
+        switch.set_valign(Gtk.Align.CENTER)
+        switch.set_sensitive(False)
+        switch.connect("notify::active", self.on_screen_reader_switch)
+        switch_row.append(switch)
+
+        status_label = Gtk.Label(label="状態を確認中…", xalign=0)
+        status_label.set_wrap(True)
+        status_label.set_selectable(True)
+        container.append(status_label)
+
+        configure_button = Gtk.Button(label="スクリーンリーダーの設定を開く")
+        configure_button.set_tooltip_text("スクリーンリーダーを有効にすると設定を開けます")
+        configure_button.set_sensitive(False)
+        configure_button.connect("clicked", self.on_screen_reader_configure)
+        container.append(configure_button)
+        self._screen_reader_widgets = {
+            "switch": switch,
+            "status": status_label,
+            "configure": configure_button,
+        }
+
+    def _sync_screen_reader_switch(self, enabled: bool) -> None:
+        switch = self._screen_reader_widgets.get("switch")
+        if switch is None:
+            return
+        self._screen_reader_syncing = True
+        try:
+            switch.set_active(enabled)
+        finally:
+            self._screen_reader_syncing = False
+
+    def _apply_screen_reader_state(self, enabled: bool) -> None:
+        self._screen_reader_enabled = enabled
+        widgets = self._screen_reader_widgets
+        self._sync_screen_reader_switch(enabled)
+        switch = widgets.get("switch")
+        if switch is not None:
+            switch.set_sensitive(not self._screen_reader_busy)
+        configure = widgets.get("configure")
+        if configure is not None:
+            configure.set_sensitive(enabled and not self._screen_reader_busy)
+            configure.set_tooltip_text(
+                "GNOME のスクリーンリーダー設定 (Orca) を開きます"
+                if enabled
+                else "スクリーンリーダーを有効にすると設定を開けます"
+            )
+        status = widgets.get("status")
+        if status is not None:
+            status.set_text("有効" if enabled else "無効")
+
+    def refresh_screen_reader(self) -> None:
+        if self._closing or self._screen_reader_busy or not self._screen_reader_widgets:
+            return
+        self._screen_reader_busy = True
+        widgets = self._screen_reader_widgets
+        switch = widgets.get("switch")
+        configure = widgets.get("configure")
+        status = widgets.get("status")
+        if switch is not None:
+            switch.set_sensitive(False)
+        if configure is not None:
+            configure.set_sensitive(False)
+        if status is not None:
+            status.set_text("状態を確認中…")
+        thread = threading.Thread(
+            target=self._screen_reader_query_worker,
+            name="speech-screen-reader-query",
+            daemon=True,
+        )
+        thread.start()
+
+    def _screen_reader_query_worker(self) -> None:
+        enabled: bool | None = None
+        error: str | None = None
+        try:
+            enabled = query_screen_reader_enabled()
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._screen_reader_query_done, enabled, error)
+
+    def _screen_reader_query_done(self, enabled: bool | None, error: str | None) -> bool:
+        if self._closing:
+            return False
+        self._screen_reader_busy = False
+        if error is not None or enabled is None:
+            status = self._screen_reader_widgets.get("status")
+            if status is not None:
+                status.set_text(f"状態取得エラー: {error}")
+            self._set_status(f"GNOME スクリーンリーダーの状態取得に失敗しました: {error}")
+            return False
+        self._apply_screen_reader_state(enabled)
+        return False
+
+    def on_screen_reader_switch(self, switch: Any, _pspec: Any) -> None:
+        if self._screen_reader_syncing or self._screen_reader_busy or self._closing:
+            return
+        enabled = bool(switch.get_active())
+        previous = self._screen_reader_enabled
+        self._screen_reader_busy = True
+        widgets = self._screen_reader_widgets
+        switch_widget = widgets.get("switch")
+        configure = widgets.get("configure")
+        status = widgets.get("status")
+        if switch_widget is not None:
+            switch_widget.set_sensitive(False)
+        if configure is not None:
+            configure.set_sensitive(False)
+        if status is not None:
+            status.set_text("有効化中…" if enabled else "無効化中…")
+        thread = threading.Thread(
+            target=self._screen_reader_set_worker,
+            args=(enabled, previous),
+            name="speech-screen-reader-set",
+            daemon=True,
+        )
+        thread.start()
+
+    def _screen_reader_set_worker(self, enabled: bool, previous: bool | None) -> None:
+        error: str | None = None
+        try:
+            set_screen_reader_enabled(enabled)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._screen_reader_set_done, enabled, previous, error)
+
+    def _screen_reader_set_done(
+        self,
+        enabled: bool,
+        previous: bool | None,
+        error: str | None,
+    ) -> bool:
+        if self._closing:
+            return False
+        self._screen_reader_busy = False
+        if error is not None:
+            if previous is not None:
+                self._apply_screen_reader_state(previous)
+            status = self._screen_reader_widgets.get("status")
+            if status is not None:
+                status.set_text(f"設定エラー: {error}")
+            self._set_status(f"GNOME スクリーンリーダーの設定に失敗しました: {error}")
+            return False
+        self._apply_screen_reader_state(enabled)
+        self._set_status(f"GNOME スクリーンリーダーを{'有効' if enabled else '無効'}にしました。")
+        return False
+
+    def on_screen_reader_configure(self, _button: Any) -> None:
+        if self._closing or self._screen_reader_busy:
+            return
+        if self._screen_reader_enabled is not True:
+            return
+        try:
+            open_screen_reader_settings()
+        except Exception as exc:
+            message = f"スクリーンリーダーの設定を開けませんでした: {exc}"
+            status = self._screen_reader_widgets.get("status")
+            if status is not None:
+                status.set_text(message)
+            self._set_status(message)
+            return
+        self._set_status("スクリーンリーダーの設定を開きました。")
 
     def _set_service_buttons_sensitive(self, service: ManagedService, *, enabled: bool) -> None:
         widgets = self._service_widgets.get(service.unit)

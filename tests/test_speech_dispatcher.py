@@ -2637,6 +2637,172 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertIs(idle_calls[0][0], worker_owner._setup_state_done)
         self.assertEqual(idle_calls[0][1:], (5, "current", None))
 
+    def test_screen_reader_gsettings_and_settings_launcher(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        get_outputs = iter(["true\n", "false\n"])
+
+        def runner(command: list[str], **kwargs: Any):
+            calls.append((command, kwargs))
+            output = next(get_outputs) if command[1] == "get" else ""
+            return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+        self.assertTrue(reader_app.query_screen_reader_enabled(runner=runner))
+        self.assertFalse(reader_app.query_screen_reader_enabled(runner=runner))
+        reader_app.set_screen_reader_enabled(True, runner=runner)
+        reader_app.set_screen_reader_enabled(False, runner=runner)
+        self.assertEqual(
+            [command for command, _kwargs in calls],
+            [
+                [
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.a11y.applications",
+                    "screen-reader-enabled",
+                ],
+                [
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.a11y.applications",
+                    "screen-reader-enabled",
+                ],
+                [
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.a11y.applications",
+                    "screen-reader-enabled",
+                    "true",
+                ],
+                [
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.a11y.applications",
+                    "screen-reader-enabled",
+                    "false",
+                ],
+            ],
+        )
+        self.assertEqual(calls[0][1]["env"]["LC_ALL"], "C")
+        with self.assertRaisesRegex(ValueError, "bool"):
+            reader_app.set_screen_reader_enabled(1, runner=runner)  # type: ignore[arg-type]
+
+        def bad_output_runner(command: list[str], **kwargs: Any):
+            del command, kwargs
+            return SimpleNamespace(returncode=0, stdout="maybe\n", stderr="")
+
+        with self.assertRaisesRegex(RuntimeError, "解析できません"):
+            reader_app.query_screen_reader_enabled(runner=bad_output_runner)
+
+        launches: list[tuple[list[str], dict[str, Any]]] = []
+
+        def fake_popen(command: list[str], **kwargs: Any):
+            launches.append((command, kwargs))
+            return SimpleNamespace()
+
+        reader_app.open_screen_reader_settings(popen=fake_popen)
+        self.assertEqual(launches[0][0], ["orca", "--setup"])
+        self.assertTrue(launches[0][1]["start_new_session"])
+
+        def missing_popen(command: list[str], **kwargs: Any):
+            del command, kwargs
+            raise FileNotFoundError("orca")
+
+        with self.assertRaisesRegex(RuntimeError, "orca が見つかりません"):
+            reader_app.open_screen_reader_settings(popen=missing_popen)
+
+    def test_screen_reader_ui_state_and_async_worker(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        class _Widget:
+            def __init__(self) -> None:
+                self.text = ""
+                self.sensitive = True
+                self.tooltip = ""
+
+            def set_text(self, text: str) -> None:
+                self.text = text
+
+            def set_sensitive(self, sensitive: bool) -> None:
+                self.sensitive = sensitive
+
+            def set_tooltip_text(self, text: str) -> None:
+                self.tooltip = text
+
+        class _Switch(_Widget):
+            def __init__(self) -> None:
+                super().__init__()
+                self.active = False
+
+            def set_active(self, active: bool) -> None:
+                self.active = active
+
+            def get_active(self) -> bool:
+                return self.active
+
+        widgets = {
+            "switch": _Switch(),
+            "status": _Widget(),
+            "configure": _Widget(),
+        }
+        statuses: list[str] = []
+        owner = SimpleNamespace(
+            _closing=False,
+            _screen_reader_busy=True,
+            _screen_reader_syncing=False,
+            _screen_reader_enabled=None,
+            _screen_reader_widgets=widgets,
+            _set_status=statuses.append,
+        )
+        owner._sync_screen_reader_switch = lambda enabled: (
+            reader_app.ReaderWindow._sync_screen_reader_switch(owner, enabled)
+        )
+        owner._apply_screen_reader_state = lambda enabled: (
+            reader_app.ReaderWindow._apply_screen_reader_state(owner, enabled)
+        )
+
+        reader_app.ReaderWindow._screen_reader_query_done(owner, False, None)
+        self.assertFalse(owner._screen_reader_busy)
+        self.assertFalse(owner._screen_reader_enabled)
+        self.assertFalse(widgets["switch"].active)
+        self.assertTrue(widgets["switch"].sensitive)
+        self.assertFalse(widgets["configure"].sensitive)
+        self.assertEqual(widgets["status"].text, "無効")
+
+        reader_app.ReaderWindow._screen_reader_query_done(owner, True, None)
+        self.assertTrue(owner._screen_reader_enabled)
+        self.assertTrue(widgets["switch"].active)
+        self.assertTrue(widgets["configure"].sensitive)
+        self.assertEqual(widgets["status"].text, "有効")
+
+        reader_app.ReaderWindow._screen_reader_set_done(owner, False, True, None)
+        self.assertFalse(owner._screen_reader_enabled)
+        self.assertFalse(widgets["switch"].active)
+        self.assertFalse(widgets["configure"].sensitive)
+        self.assertEqual(widgets["status"].text, "無効")
+        self.assertIn("無効にしました", statuses[-1])
+
+        reader_app.ReaderWindow._screen_reader_set_done(owner, True, False, "denied")
+        self.assertFalse(owner._screen_reader_enabled)
+        self.assertEqual(widgets["status"].text, "設定エラー: denied")
+        self.assertIn("失敗しました", statuses[-1])
+
+        with patch.object(reader_app, "query_screen_reader_enabled", return_value=True) as query:
+            idle_calls: list[tuple[Any, ...]] = []
+            fake_glib = SimpleNamespace(
+                idle_add=lambda callback, *args: idle_calls.append((callback, *args))
+            )
+            worker_owner = SimpleNamespace(
+                _closing=False, _screen_reader_query_done=lambda *_args: None
+            )
+            with patch.object(reader_app, "GLib", fake_glib):
+                reader_app.ReaderWindow._screen_reader_query_worker(worker_owner)
+        query.assert_called_once_with()
+        self.assertEqual(len(idle_calls), 1)
+        self.assertIs(idle_calls[0][0], worker_owner._screen_reader_query_done)
+        self.assertEqual(idle_calls[0][1:], (True, None))
+
     def test_service_status_query_parses_and_formats_state(self) -> None:
         from speech_dispatcher import app as reader_app
 
