@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Firefox Speech Dispatcher Timing Test</title>
+<title>音声読み上げテスト</title>
 <style>
 :root {
   color-scheme: light;
@@ -59,6 +59,14 @@ main {
   flex: 0 0 auto;
 }
 
+.hero-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  min-width: 0;
+}
+
 .hero h1 {
   margin: 0;
   font-size: clamp(1.35rem, 2.1vw, 1.75rem);
@@ -69,6 +77,15 @@ main {
   margin: 0;
   color: var(--muted);
   font-size: 0.86rem;
+}
+
+.hero .condition {
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+.hero .tagline {
+  font-size: 0.84rem;
 }
 
 .layout {
@@ -331,26 +348,13 @@ input[type="range"] {
   margin-top: 10px;
 }
 
-details.advanced {
-  margin-top: 12px;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-muted);
-}
-
-details.advanced summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 0.8rem;
-  font-weight: 650;
-}
-
-.advanced-grid {
+.settings-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
-  margin-top: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 
 pre {
@@ -404,7 +408,7 @@ pre {
 
 #log {
   flex: 1 1 auto;
-  min-height: 110px;
+  min-height: 80px;
   overflow: auto;
   background: #111827;
   color: #d1d5db;
@@ -447,7 +451,7 @@ pre {
   }
 
   .mode-row,
-  .advanced-grid {
+  .settings-grid {
     grid-template-columns: 1fr;
   }
 
@@ -460,8 +464,13 @@ pre {
 <body>
 <main>
   <header class="hero">
-    <h1>Speech Dispatcher Timing Test</h1>
-    <p>Firefox の読み上げ速度とキュー／分割再生を確認します。</p>
+    <div class="hero-main">
+      <h1>音声読み上げテスト</h1>
+      <p class="condition">Speech Dispatcher が有効になる条件: Linux 版 Firefox ／
+        <code>media.webspeech.synth.enabled</code> が有効 ／
+        Speech Dispatcher に接続可能（Irodori-TTS を使うには既定モジュールに設定）</p>
+    </div>
+    <p class="tagline">読み上げ速度とキュー／分割再生を確認します。</p>
   </header>
 
   <div class="layout">
@@ -505,23 +514,20 @@ pre {
           <span>2.5× 速い</span>
         </div>
 
-        <details class="advanced">
-          <summary>詳細設定</summary>
-          <div class="advanced-grid">
-            <label class="field">
-              <span>音高</span>
-              <input id="pitch" type="number" value="1" min="0" max="2" step="0.1">
-            </label>
-            <label class="field">
-              <span>音量</span>
-              <input id="volume" type="number" value="1" min="0" max="1" step="0.1">
-            </label>
-            <label class="field">
-              <span>END後の待機時間 (ms)</span>
-              <input id="delay" type="number" value="0" min="0" max="5000" step="50">
-            </label>
-          </div>
-        </details>
+        <div class="settings-grid">
+          <label class="field">
+            <span>音高</span>
+            <input id="pitch" type="number" value="1" min="0" max="2" step="0.1">
+          </label>
+          <label class="field">
+            <span>音量</span>
+            <input id="volume" type="number" value="1" min="0" max="1" step="0.1">
+          </label>
+          <label class="field">
+            <span>END後の待機時間 (ms)</span>
+            <input id="delay" type="number" value="0" min="0" max="5000" step="50">
+          </label>
+        </div>
       </section>
 
       <section class="card reading-card">
