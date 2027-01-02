@@ -16,7 +16,10 @@ DEFAULT_HF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
 DEFAULT_CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
 DEFAULT_SOCKET_NAME = "irodori-tts-spd.sock"
 DEFAULT_VOICE_NAME = "default"
-MIN_DURATION_SCALE = 0.3
+# Below roughly 0.85 the flow model runs out of latent frames before the sentence is
+# finished, cutting off the end of the sentence. The bundled voice profiles bottom out
+# near this value, so fast Speech Dispatcher rates must not scale shorter than it.
+MIN_DURATION_SCALE = 0.85
 MAX_DURATION_SCALE = 3.0
 
 

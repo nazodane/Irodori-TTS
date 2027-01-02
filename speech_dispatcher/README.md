@@ -192,7 +192,7 @@ python3 speech_dispatcher/app.py --rate 25 --pitch 0 --volume 80 --text "こん�
 
 | Speech Dispatcher | 範囲（既定値） | Irodori-TTS での挙動 |
 | --- | --- | --- |
-| `rate` | `-100..+100` (`0`) | `duration_scale = base * 2^(-rate/100)`（`0.3..3.0` にクランプ） |
+| `rate` | `-100..+100` (`0`) | `duration_scale = base * 2^(-rate/100)`（`0.85..3.0` にクランプ。速すぎる値は文末が切れるため下限を設けています） |
 | `volume` | `-100..+100` (`+100`) | 線形ゲイン `(volume + 100) / 200` を PCM_16 出力へ適用（`-100` は無音） |
 | `pitch` | `-100..+100` (`0`) | 互換のため受理しますが、Irodori-TTS では未使用です |
 | `language` | 言語コード | 受理しますが、声の設定は `voices` プロファイルで決まります |

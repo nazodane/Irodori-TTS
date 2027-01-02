@@ -41,10 +41,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class ConfigAndMappingTests(unittest.TestCase):
     def test_rate_to_duration_scale(self) -> None:
         self.assertAlmostEqual(rate_to_duration_scale(0), 1.0)
-        self.assertAlmostEqual(rate_to_duration_scale(100), 0.5)
+        self.assertAlmostEqual(rate_to_duration_scale(100), 0.85)
         self.assertAlmostEqual(rate_to_duration_scale(-100), 2.0)
-        self.assertAlmostEqual(rate_to_duration_scale(200), 0.5)
-        self.assertAlmostEqual(rate_to_duration_scale(100, base_scale=0.4), 0.3)
+        self.assertAlmostEqual(rate_to_duration_scale(200), 0.85)
+        self.assertAlmostEqual(rate_to_duration_scale(100, base_scale=0.4), 0.85)
         self.assertAlmostEqual(rate_to_duration_scale(-100, base_scale=2.0), 3.0)
 
     def test_volume_to_gain(self) -> None:
