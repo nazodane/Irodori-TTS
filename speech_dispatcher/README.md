@@ -12,7 +12,8 @@ Speech Dispatcher のカスタム出力モジュールから Irodori-TTS v5 を�
 - `irodori.conf`: `sd_irodori.py` 用の設定テンプレート。
 - `config.example.json`: サーバー設定とボイスプロファイルの例。
 - `irodori-tts-spd.service`: `systemd --user` 用ユニットファイル。
-- `install.sh`: `~/.config/speech-dispatcher/modules/` に `sd_irodori` ランチャーと `irodori.conf` を、`~/.config/irodori-tts-spd/` に設定を配置するスクリプト（`--uninstall` / `--purge` で削除も可能）。
+- `speechd_config.py`: `~/.config/speech-dispatcher/speechd.conf` 内の `irodori` 用 `AddModule` / `DefaultModule` / `LanguageDefaultModule` を管理する標準ライブラリのみのヘルパー。
+- `install.sh`: `~/.local/libexec/speech-dispatcher-modules/` に `sd_irodori` ランチャーを、`~/.config/speech-dispatcher/modules/` に `irodori.conf` を、`~/.config/irodori-tts-spd/` に設定を配置し、`~/.config/speech-dispatcher/speechd.conf` への `AddModule` 追加・削除も行うスクリプト（`--uninstall` / `--purge` で削除も可能）。
 - `tune_voices.py`: 参照音声の候補生成・音響スコア選定（F0・抑揚・帯域エネルギー・周期性）・スペクトログラム出力を行う調整スクリプト。候補と検証音声は音響評価の前に `KG.versatile_audio_super_resolution` の AudioSR で 48 kHz へ超解像度化します。`--list-presets` で利用可能なプリセットを一覧表示できます。
 - `voice_evaluation.py`: `tune_voices.py` と GTK4 リーダーの音源評価で共有する音響指標・スコア・アーティファクト/こもり診断・AudioSR 復元・AADD 診断の処理。重い依存は評価実行時に遅延読み込みします。
 
@@ -35,7 +36,7 @@ chmod +x speech_dispatcher/install.sh
 
 既存の `voices/*.wav` は既定では上書きされません。`tune_voices.py --apply` などで更新した参照音声を配置先へ反映したい場合は `./speech_dispatcher/install.sh --update-voices` を実行してください（`config.json` は既存のまま保持されます）。`config.json` と参照 WAV を同梱の標準設定へ戻したい場合は `./speech_dispatcher/install.sh --reset` を実行します（`--systemd` と併用するとユニットも再生成されます）。
 
-導入したモジュール（`sd_irodori` / `irodori.conf`）と systemd ユニットを削除する場合は `--uninstall` を実行します。`config.json`・参照 WAV・リーダーの保存設定は既定で保持され、`--purge` を併用すると `~/.config/irodori-tts-spd/` ごと削除します（`speechd.conf` の追記は手動で削除してください）。
+導入したモジュール（`sd_irodori` / `irodori.conf`）、`speechd.conf` の `irodori` エントリ、および systemd ユニットを削除する場合は `--uninstall` を実行します。`config.json`・参照 WAV・リーダーの保存設定は既定で保持され、`--purge` を併用すると `~/.config/irodori-tts-spd/` ごと削除します。
 
 ```bash
 ./speech_dispatcher/install.sh --uninstall
@@ -44,20 +45,16 @@ chmod +x speech_dispatcher/install.sh
 
 ### 2. `~/.config/speech-dispatcher/speechd.conf` を編集
 
-まだファイルがない場合は `/etc/speech-dispatcher/speechd.conf` をコピーします。
-
-```bash
-cp /etc/speech-dispatcher/speechd.conf ~/.config/speech-dispatcher/speechd.conf
-```
-
-以下を追記（またはコメント解除して編集）します。`AddModule` には `install.sh` が表示する絶対パスを入れてください（`~` や `$HOME` は展開されないため、実際のホームディレクトリに置き換えます。例は `/home/yourname`）。
+`install.sh` が `~/.config/speech-dispatcher/speechd.conf`（未作成なら `/etc/speech-dispatcher/speechd.conf` からコピー）に `AddModule` 行を自動で追加・更新します。標準モジュールとして使いたい場合は、リーダー UI の「標準モジュールにする」ボタン（または `speechd.conf` への追記）で設定できます。
 
 ```text
-AddModule "irodori" "/home/yourname/.config/speech-dispatcher/modules/sd_irodori" "/home/yourname/.config/speech-dispatcher/modules/irodori.conf"
+AddModule "irodori" "/home/yourname/.local/libexec/speech-dispatcher-modules/sd_irodori" "/home/yourname/.config/speech-dispatcher/modules/irodori.conf"
 LanguageDefaultModule "ja" "irodori"
 # 全体を Irodori-TTS にしたい場合:
 # DefaultModule irodori
 ```
+
+※Speech Dispatcher 0.12.1 では実行ファイル名を相対名 `"sd_irodori"` にすると、`~/.local/libexec/speech-dispatcher-modules/sd_irodori` を確認した後に `/usr/lib/speech-dispatcher-modules/sd_irodori` を実行しようとして失敗するため、必ず絶対パスを指定してください。
 
 ### 3. デーモンを起動
 

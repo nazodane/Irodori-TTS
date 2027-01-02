@@ -1131,11 +1131,12 @@ IRODORI_SERVICE = ManagedService(
     autostart_controls=True,
 )
 MANAGED_SERVICES = (SPEECH_DISPATCHER_SERVICE, IRODORI_SERVICE)
-SERVICE_ACTIONS = frozenset({"start", "stop", "restart", "enable", "disable"})
+SERVICE_ACTIONS = frozenset({"start", "stop", "force_stop", "restart", "enable", "disable"})
 AUTOSTART_ACTIONS = frozenset({"enable", "disable"})
 SERVICE_ACTION_LABELS = {
     "start": "開始",
     "stop": "停止",
+    "force_stop": "強制停止",
     "restart": "再起動",
     "enable": "自動起動の有効化",
     "disable": "自動起動の無効化",
@@ -1332,13 +1333,28 @@ def run_service_action(
     """Control a managed service or its autostart with ``systemctl --user``."""
     if action not in SERVICE_ACTIONS:
         raise ValueError(f"Unknown service action: {action!r}")
+    run = runner or subprocess.run
+    if action == "force_stop":
+        outputs: list[str] = []
+        extra_units = tuple(unit for unit in service.stop_targets() if unit != service.unit)
+        if extra_units:
+            # Stop companion sockets first so killing the service does not immediately respawn it.
+            outputs.append(_run_systemctl_user(["stop", *extra_units], runner=run, timeout=timeout))
+        outputs.append(
+            _run_systemctl_user(
+                ["kill", "--kill-who=all", "--signal=SIGKILL", service.unit],
+                runner=run,
+                timeout=timeout,
+            )
+        )
+        return "\n".join(part for part in outputs if part)
     if action in AUTOSTART_ACTIONS:
         units: tuple[str, ...] = (service.unit,)
     else:
         units = service.stop_targets() if action == "stop" else (service.unit,)
     return _run_systemctl_user(
         [action, *units],
-        runner=runner or subprocess.run,
+        runner=run,
         timeout=timeout,
     )
 
@@ -1462,6 +1478,7 @@ def expected_setup_files(
     repo_root = source_dir.parent
     xdg = _xdg_config_home()
     modules_dir = xdg / "speech-dispatcher" / "modules"
+    module_bin_dir = Path.home() / ".local" / "libexec" / "speech-dispatcher-modules"
     irodori_dir = xdg / "irodori-tts-spd"
     unit_path = xdg / "systemd" / "user" / "irodori-tts-spd.service"
 
@@ -1480,10 +1497,58 @@ def expected_setup_files(
         .replace("__CONFIG_PATH__", str(irodori_dir / "config.json"))
     )
     return {
-        modules_dir / "sd_irodori": launcher,
+        module_bin_dir / "sd_irodori": launcher,
         modules_dir / "irodori.conf": conf,
         unit_path: unit,
     }
+
+
+def default_module_button_label(is_default: bool) -> str:
+    """Return the toggle button label for making irodori the default or optional module."""
+    return "オプションモジュールにする" if is_default else "標準モジュールにする"
+
+
+def detect_default_module_enabled() -> bool:
+    """Return True iff ``irodori`` is the active ``DefaultModule`` in user ``speechd.conf``."""
+    from speech_dispatcher import speechd_config
+
+    cfg_path = speechd_config.default_speechd_conf_path(_xdg_config_home())
+    if not cfg_path.is_file():
+        return False
+    try:
+        return speechd_config.is_default_module(cfg_path.read_text(encoding="utf-8"))
+    except OSError:
+        return False
+
+
+def apply_default_module_setting(
+    enabled: bool,
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = 120.0,
+) -> bool:
+    """Set ``DefaultModule irodori`` on or off and restart speech-dispatcher if running.
+
+    Returns True if ``speech-dispatcher.service`` was restarted.
+    """
+    from speech_dispatcher import speechd_config
+
+    cfg_path = speechd_config.default_speechd_conf_path(_xdg_config_home())
+    speechd_config.ensure_speechd_conf_exists(cfg_path)
+    original = cfg_path.read_text(encoding="utf-8")
+    updated = speechd_config.set_default_module(original, enabled)
+    if updated != original:
+        speechd_config.write_text_atomic(cfg_path, updated)
+
+    run = runner or subprocess.run
+    try:
+        status = query_service_status("speech-dispatcher.service", runner=run, timeout=timeout)
+    except Exception:
+        return False
+    if status.active_state in {"active", "activating", "reloading"}:
+        _run_systemctl_user(["restart", "speech-dispatcher.service"], runner=run, timeout=timeout)
+        return True
+    return False
 
 
 def detect_setup_install_state(
@@ -1492,14 +1557,18 @@ def detect_setup_install_state(
     python_bin: str | None = None,
 ) -> str:
     """Classify the user install as current, update available, or not installed."""
+    from speech_dispatcher import speechd_config
+
     script = (Path(script_path) if script_path is not None else install_script_path()).resolve()
     source_dir = script.parent
     xdg = _xdg_config_home()
     irodori_dir = xdg / "irodori-tts-spd"
+    module_bin = Path.home() / ".local" / "libexec" / "speech-dispatcher-modules" / "sd_irodori"
+    module_conf = xdg / "speech-dispatcher" / "modules" / "irodori.conf"
     expected = expected_setup_files(script_path=script, python_bin=python_bin)
     module_files = (
-        xdg / "speech-dispatcher" / "modules" / "sd_irodori",
-        xdg / "speech-dispatcher" / "modules" / "irodori.conf",
+        module_bin,
+        module_conf,
         xdg / "systemd" / "user" / "irodori-tts-spd.service",
     )
     if not any(path.exists() for path in module_files):
@@ -1510,6 +1579,13 @@ def detect_setup_install_state(
                 return SETUP_INSTALL_STATE_UPDATE
         except OSError:
             return SETUP_INSTALL_STATE_UPDATE
+    speechd_conf = speechd_config.default_speechd_conf_path(xdg)
+    try:
+        conf_text = speechd_conf.read_text(encoding="utf-8")
+    except OSError:
+        return SETUP_INSTALL_STATE_UPDATE
+    if not speechd_config.has_exact_add_module(conf_text, str(module_bin), str(module_conf)):
+        return SETUP_INSTALL_STATE_UPDATE
     if not (irodori_dir / "config.json").is_file():
         return SETUP_INSTALL_STATE_UPDATE
     source_voices = source_dir / "voices"
@@ -1825,6 +1901,7 @@ class ReaderWindow(_WindowBase):
         self._setup_busy = False
         self._setup_widgets: dict[str, Any] = {}
         self._setup_install_state: str | None = None
+        self._irodori_default_module: bool | None = None
         self._setup_state_check_generation = 0
         self._screen_reader_widgets: dict[str, Any] = {}
         self._screen_reader_enabled: bool | None = None
@@ -2700,11 +2777,21 @@ class ReaderWindow(_WindowBase):
             first_row.append(button)
             buttons[action] = button
 
+        second_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        panel.append(second_row)
+
+        default_button = Gtk.Button(label=default_module_button_label(False))
+        default_button.set_hexpand(True)
+        default_button.connect("clicked", lambda _button: self.on_toggle_default_module())
+        second_row.append(default_button)
+        buttons["default_module"] = default_button
+
         uninstall_button = Gtk.Button(label=SETUP_ACTION_LABELS["uninstall"])
+        uninstall_button.set_hexpand(True)
         uninstall_button.connect(
             "clicked", lambda _button, act="uninstall": self.on_setup_action(act)
         )
-        panel.append(uninstall_button)
+        second_row.append(uninstall_button)
         buttons["uninstall"] = uninstall_button
 
         status_label = Gtk.Label(label="", xalign=0)
@@ -2737,6 +2824,10 @@ class ReaderWindow(_WindowBase):
             buttons["install"].set_sensitive(install_sensitive and not self._setup_busy)
         if "reset" in buttons:
             buttons["reset"].set_sensitive(not self._setup_busy)
+        if "default_module" in buttons:
+            is_default = bool(getattr(self, "_irodori_default_module", False))
+            buttons["default_module"].set_label(default_module_button_label(is_default))
+            buttons["default_module"].set_sensitive(uninstall_sensitive and not self._setup_busy)
         if "uninstall" in buttons:
             buttons["uninstall"].set_sensitive(uninstall_sensitive and not self._setup_busy)
 
@@ -2753,19 +2844,22 @@ class ReaderWindow(_WindowBase):
 
     def _setup_state_worker(self, generation: int) -> None:
         state: str | None = None
+        is_default: bool | None = None
         error: str | None = None
         try:
             state = detect_setup_install_state()
+            is_default = detect_default_module_enabled()
         except Exception as exc:
             error = str(exc)
         if GLib is not None and not self._closing:
-            GLib.idle_add(self._setup_state_done, generation, state, error)
+            GLib.idle_add(self._setup_state_done, generation, state, error, is_default)
 
     def _setup_state_done(
         self,
         generation: int,
         state: str | None,
         error: str | None,
+        is_default: bool | None = None,
     ) -> bool:
         if self._closing or generation != self._setup_state_check_generation:
             return False
@@ -2777,7 +2871,66 @@ class ReaderWindow(_WindowBase):
                 )
             return False
         self._setup_install_state = state
+        if is_default is not None:
+            self._irodori_default_module = bool(is_default)
         self._apply_setup_install_state()
+        return False
+
+    def on_toggle_default_module(self) -> None:
+        if self._closing or self._setup_busy:
+            return
+        currently_default = bool(getattr(self, "_irodori_default_module", False))
+        target_enabled = not currently_default
+        label = default_module_button_label(currently_default)
+        self._setup_busy = True
+        self._set_setup_buttons_sensitive(False)
+        self._set_setup_status(f"{label}を実行中…")
+        self._set_status(f"{label}を実行しています…")
+        thread = threading.Thread(
+            target=self._default_module_worker,
+            args=(target_enabled,),
+            name="speech-default-module",
+            daemon=True,
+        )
+        thread.start()
+
+    def _default_module_worker(self, enabled: bool) -> None:
+        restarted = False
+        error: str | None = None
+        try:
+            restarted = apply_default_module_setting(enabled)
+        except Exception as exc:
+            error = str(exc)
+        if GLib is not None and not self._closing:
+            GLib.idle_add(self._default_module_done, enabled, restarted, error)
+
+    def _default_module_done(
+        self,
+        enabled: bool,
+        restarted: bool,
+        error: str | None,
+    ) -> bool:
+        if self._closing:
+            return False
+        self._setup_busy = False
+        if error is not None:
+            self._set_setup_buttons_sensitive(True)
+            message = f"標準モジュールの切り替えに失敗しました: {error}"
+            self._set_setup_status(message)
+            self._set_status(message)
+            return False
+        self._irodori_default_module = enabled
+        self._set_setup_buttons_sensitive(True)
+        mode_text = "標準モジュール" if enabled else "オプションモジュール"
+        suffix = (
+            "Speech Dispatcher を再起動しました。"
+            if restarted
+            else "次回 Speech Dispatcher 起動時から反映されます。"
+        )
+        message = f"Irodori-TTS を{mode_text}に設定しました。{suffix}"
+        self._set_setup_status(message)
+        self._set_status(message)
+        self.refresh_services()
         return False
 
     def _set_setup_status(self, text: str) -> None:
@@ -2839,7 +2992,9 @@ class ReaderWindow(_WindowBase):
         elif action == "reset":
             message = "標準設定へ戻しました。Irodori-TTS デーモンを再起動すると反映されます。"
         else:
-            message = "アンインストールが完了しました。speechd.conf の設定を確認してください。"
+            message = (
+                "アンインストールが完了しました。Speech Dispatcher を再起動すると反映されます。"
+            )
         self._set_setup_status(message)
         self._set_status(message)
         self.refresh_services()
@@ -2886,7 +3041,7 @@ class ReaderWindow(_WindowBase):
             buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             group.append(buttons)
             action_buttons: dict[str, Any] = {}
-            for action in ("start", "stop", "restart"):
+            for action in ("start", "stop", "force_stop", "restart"):
                 button = Gtk.Button(label=SERVICE_ACTION_LABELS[action])
                 button.connect(
                     "clicked",
@@ -3268,12 +3423,13 @@ class ReaderWindow(_WindowBase):
             return False
 
         if service.unit == SPEECH_DISPATCHER_SERVICE.unit:
-            if action == "stop":
+            if action in {"stop", "force_stop"}:
                 self._cancel_connect_attempt()
                 self._close_client()
                 self._clear_dispatcher_state(connecting=False)
                 self._set_connected(False)
-                self._set_status("Speech Dispatcher サービスを停止しました。")
+                verb = "強制停止" if action == "force_stop" else "停止"
+                self._set_status(f"Speech Dispatcher サービスを{verb}しました。")
             else:
                 # The systemd socket listens before the daemon finishes initializing;
                 # connect in the background and retry briefly instead of freezing GTK.

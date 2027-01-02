@@ -2525,11 +2525,13 @@ class ReaderAppHelperTests(unittest.TestCase):
 
         script = REPO_ROOT / "speech_dispatcher" / "install.sh"
         with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
             xdg = Path(tmp) / "xdg"
             env = os.environ.copy()
+            env["HOME"] = str(home)
             env["XDG_CONFIG_HOME"] = str(xdg)
             env["PYTHON_BIN"] = sys.executable
-            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+            with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}):
                 self.assertEqual(
                     reader_app.detect_setup_install_state(
                         script_path=script, python_bin=sys.executable
@@ -2551,6 +2553,19 @@ class ReaderAppHelperTests(unittest.TestCase):
                 )
                 conf = xdg / "speech-dispatcher" / "modules" / "irodori.conf"
                 conf.write_text(conf.read_text(encoding="utf-8") + "# old\n", encoding="utf-8")
+                self.assertEqual(
+                    reader_app.detect_setup_install_state(
+                        script_path=script, python_bin=sys.executable
+                    ),
+                    reader_app.SETUP_INSTALL_STATE_UPDATE,
+                )
+                # Restoring irodori.conf while removing AddModule must still request update.
+                conf.write_text(
+                    (REPO_ROOT / "speech_dispatcher" / "irodori.conf").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                speechd_conf = xdg / "speech-dispatcher" / "speechd.conf"
+                speechd_conf.write_text("# empty\n", encoding="utf-8")
                 self.assertEqual(
                     reader_app.detect_setup_install_state(
                         script_path=script, python_bin=sys.executable
@@ -2622,9 +2637,14 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertTrue(buttons["install"].sensitive)
         self.assertFalse(buttons["uninstall"].sensitive)
 
-        with patch.object(
-            reader_app, "detect_setup_install_state", return_value="current"
-        ) as detect:
+        with (
+            patch.object(
+                reader_app, "detect_setup_install_state", return_value="current"
+            ) as detect,
+            patch.object(
+                reader_app, "detect_default_module_enabled", return_value=True
+            ) as detect_default,
+        ):
             idle_calls: list[tuple[Any, ...]] = []
             fake_glib = SimpleNamespace(
                 idle_add=lambda callback, *args: idle_calls.append((callback, *args))
@@ -2633,9 +2653,77 @@ class ReaderAppHelperTests(unittest.TestCase):
             with patch.object(reader_app, "GLib", fake_glib):
                 reader_app.ReaderWindow._setup_state_worker(worker_owner, 5)
         detect.assert_called_once_with()
+        detect_default.assert_called_once_with()
         self.assertEqual(len(idle_calls), 1)
         self.assertIs(idle_calls[0][0], worker_owner._setup_state_done)
-        self.assertEqual(idle_calls[0][1:], (5, "current", None))
+        self.assertEqual(idle_calls[0][1:], (5, "current", None, True))
+
+    def test_speechd_config_and_default_module_toggle(self) -> None:
+        from speech_dispatcher import app as reader_app
+        from speech_dispatcher import speechd_config
+
+        sample = (
+            '#AddModule "irodori" "old" "old.conf"\n'
+            'AddModule "espeak-ng" "sd_espeak-ng" "espeak-ng.conf"\n'
+            "DefaultModule espeak-ng\n"
+        )
+        added = speechd_config.ensure_add_module(sample, "/abs/sd_irodori", "/abs/irodori.conf")
+        self.assertIn('#AddModule "irodori" "old" "old.conf"\n', added)
+        self.assertIn('AddModule "irodori" "/abs/sd_irodori" "/abs/irodori.conf"\n', added)
+        self.assertTrue(
+            speechd_config.has_exact_add_module(added, "/abs/sd_irodori", "/abs/irodori.conf")
+        )
+        self.assertFalse(speechd_config.is_default_module(added))
+
+        enabled = speechd_config.set_default_module(added, True)
+        self.assertTrue(speechd_config.is_default_module(enabled))
+        self.assertNotIn("DefaultModule espeak-ng", enabled)
+        self.assertIn("DefaultModule irodori\n", enabled)
+
+        disabled = speechd_config.set_default_module(enabled, False)
+        self.assertFalse(speechd_config.is_default_module(disabled))
+        self.assertIn("# DefaultModule irodori\n", disabled)
+        self.assertIn('AddModule "irodori" "/abs/sd_irodori" "/abs/irodori.conf"\n', disabled)
+        re_enabled = speechd_config.set_default_module(disabled, True)
+        self.assertTrue(speechd_config.is_default_module(re_enabled))
+        self.assertEqual(re_enabled, enabled)
+
+        with_lang = enabled + 'LanguageDefaultModule "ja" "irodori"\n'
+        removed = speechd_config.remove_module_entries(with_lang)
+        self.assertNotIn('AddModule "irodori" "/abs/sd_irodori" "/abs/irodori.conf"\n', removed)
+        self.assertNotIn("DefaultModule irodori", removed)
+        self.assertNotIn('LanguageDefaultModule "ja" "irodori"', removed)
+        self.assertIn('AddModule "espeak-ng"', removed)
+        self.assertIn('#AddModule "irodori" "old" "old.conf"\n', removed)
+
+        self.assertEqual(reader_app.default_module_button_label(False), "標準モジュールにする")
+        self.assertEqual(reader_app.default_module_button_label(True), "オプションモジュールにする")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp) / "xdg"
+            conf_path = xdg / "speech-dispatcher" / "speechd.conf"
+            conf_path.parent.mkdir(parents=True, exist_ok=True)
+            conf_path.write_text(added, encoding="utf-8")
+            commands: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], **_kwargs: Any):
+                commands.append(cmd)
+                if "show" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\n",
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+                restarted = reader_app.apply_default_module_setting(True, runner=fake_runner)
+                self.assertTrue(restarted)
+                self.assertTrue(reader_app.detect_default_module_enabled())
+                restarted_off = reader_app.apply_default_module_setting(False, runner=fake_runner)
+                self.assertTrue(restarted_off)
+                self.assertFalse(reader_app.detect_default_module_enabled())
+            self.assertIn(["systemctl", "--user", "restart", "speech-dispatcher.service"], commands)
 
     def test_screen_reader_gsettings_and_settings_launcher(self) -> None:
         from speech_dispatcher import app as reader_app
@@ -2873,6 +2961,10 @@ class ReaderAppHelperTests(unittest.TestCase):
 
         reader_app.run_service_action("start", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner)
         reader_app.run_service_action("stop", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner)
+        reader_app.run_service_action(
+            "force_stop", reader_app.SPEECH_DISPATCHER_SERVICE, runner=runner
+        )
+        reader_app.run_service_action("force_stop", reader_app.IRODORI_SERVICE, runner=runner)
         reader_app.run_service_action("restart", reader_app.IRODORI_SERVICE, runner=runner)
         reader_app.run_service_action("enable", reader_app.IRODORI_SERVICE, runner=runner)
         reader_app.run_service_action("disable", reader_app.IRODORI_SERVICE, runner=runner)
@@ -2886,6 +2978,23 @@ class ReaderAppHelperTests(unittest.TestCase):
                     "stop",
                     "speech-dispatcher.service",
                     "speech-dispatcher.socket",
+                ],
+                ["systemctl", "--user", "stop", "speech-dispatcher.socket"],
+                [
+                    "systemctl",
+                    "--user",
+                    "kill",
+                    "--kill-who=all",
+                    "--signal=SIGKILL",
+                    "speech-dispatcher.service",
+                ],
+                [
+                    "systemctl",
+                    "--user",
+                    "kill",
+                    "--kill-who=all",
+                    "--signal=SIGKILL",
+                    "irodori-tts-spd.service",
                 ],
                 ["systemctl", "--user", "restart", "irodori-tts-spd.service"],
                 ["systemctl", "--user", "enable", "irodori-tts-spd.service"],
@@ -4555,8 +4664,10 @@ class SocketProtocolTests(unittest.TestCase):
             self.assertEqual(wf.getnframes(), 160)
 
     def test_install_script_renders_configs_to_custom_xdg(self) -> None:
+        home_dir = Path(self.tmp.name) / "home"
         xdg_dir = Path(self.tmp.name) / "xdg"
         env = os.environ.copy()
+        env["HOME"] = str(home_dir)
         env["XDG_CONFIG_HOME"] = str(xdg_dir)
         env["PYTHON_BIN"] = sys.executable
         proc = subprocess.run(
@@ -4568,12 +4679,18 @@ class SocketProtocolTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori.conf"
-        mod_launcher = xdg_dir / "speech-dispatcher" / "modules" / "sd_irodori"
+        mod_launcher = home_dir / ".local" / "libexec" / "speech-dispatcher-modules" / "sd_irodori"
+        speechd_conf = xdg_dir / "speech-dispatcher" / "speechd.conf"
         cfg_json = xdg_dir / "irodori-tts-spd" / "config.json"
         unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
         self.assertTrue(mod_conf.exists())
         self.assertTrue(mod_launcher.exists())
         self.assertTrue(os.access(mod_launcher, os.X_OK))
+        self.assertTrue(speechd_conf.exists())
+        self.assertIn(
+            f'AddModule "irodori" "{mod_launcher}" "{mod_conf}"',
+            speechd_conf.read_text(encoding="utf-8"),
+        )
         self.assertTrue(cfg_json.exists())
         self.assertTrue((xdg_dir / "irodori-tts-spd" / "voices" / "default.wav").exists())
         self.assertTrue(unit.exists())
@@ -4606,8 +4723,10 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertTrue(shutil.which("python3") is not None)
 
     def test_install_script_update_voices_overwrites_existing(self) -> None:
+        home_dir = Path(self.tmp.name) / "home-update"
         xdg_dir = Path(self.tmp.name) / "xdg-update"
         env = os.environ.copy()
+        env["HOME"] = str(home_dir)
         env["XDG_CONFIG_HOME"] = str(xdg_dir)
         env["PYTHON_BIN"] = sys.executable
         proc = subprocess.run(
@@ -4642,8 +4761,10 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), source.read_bytes())
 
     def test_install_script_reset_restores_bundled_defaults(self) -> None:
+        home_dir = Path(self.tmp.name) / "home-reset"
         xdg_dir = Path(self.tmp.name) / "xdg-reset"
         env = os.environ.copy()
+        env["HOME"] = str(home_dir)
         env["XDG_CONFIG_HOME"] = str(xdg_dir)
         env["PYTHON_BIN"] = sys.executable
         install = ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")]
@@ -4652,7 +4773,7 @@ class SocketProtocolTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori.conf"
-        mod_launcher = xdg_dir / "speech-dispatcher" / "modules" / "sd_irodori"
+        mod_launcher = home_dir / ".local" / "libexec" / "speech-dispatcher-modules" / "sd_irodori"
         cfg_json = xdg_dir / "irodori-tts-spd" / "config.json"
         unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
         voice = xdg_dir / "irodori-tts-spd" / "voices" / "default.wav"
@@ -4691,8 +4812,10 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertIn("Restored", proc.stdout)
 
     def test_install_script_uninstall_and_purge(self) -> None:
+        home_dir = Path(self.tmp.name) / "home-uninstall"
         xdg_dir = Path(self.tmp.name) / "xdg-uninstall"
         env = os.environ.copy()
+        env["HOME"] = str(home_dir)
         env["XDG_CONFIG_HOME"] = str(xdg_dir)
         env["PYTHON_BIN"] = sys.executable
         install = ["bash", str(REPO_ROOT / "speech_dispatcher" / "install.sh")]
@@ -4701,11 +4824,18 @@ class SocketProtocolTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         mod_conf = xdg_dir / "speech-dispatcher" / "modules" / "irodori.conf"
-        mod_launcher = xdg_dir / "speech-dispatcher" / "modules" / "sd_irodori"
+        mod_launcher = home_dir / ".local" / "libexec" / "speech-dispatcher-modules" / "sd_irodori"
+        speechd_conf = xdg_dir / "speech-dispatcher" / "speechd.conf"
         unit = xdg_dir / "systemd" / "user" / "irodori-tts-spd.service"
         cfg_dir = xdg_dir / "irodori-tts-spd"
         self.assertTrue(mod_conf.exists())
         self.assertTrue(mod_launcher.exists())
+        self.assertTrue(speechd_conf.exists())
+        speechd_conf.write_text(
+            speechd_conf.read_text(encoding="utf-8")
+            + 'DefaultModule irodori\nLanguageDefaultModule "ja" "irodori"\n',
+            encoding="utf-8",
+        )
         self.assertTrue(unit.exists())
         self.assertTrue((cfg_dir / "config.json").exists())
 
@@ -4716,6 +4846,11 @@ class SocketProtocolTests(unittest.TestCase):
         self.assertFalse(mod_conf.exists())
         self.assertFalse(mod_launcher.exists())
         self.assertFalse(unit.exists())
+        self.assertNotIn('AddModule "irodori"', speechd_conf.read_text(encoding="utf-8"))
+        self.assertNotIn("DefaultModule irodori", speechd_conf.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            'LanguageDefaultModule "ja" "irodori"', speechd_conf.read_text(encoding="utf-8")
+        )
         self.assertTrue((cfg_dir / "config.json").exists())
         self.assertTrue((cfg_dir / "voices" / "default.wav").exists())
         self.assertIn("--purge", proc.stdout)

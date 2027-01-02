@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 SPD_DIR="${XDG_CONFIG_HOME}/speech-dispatcher"
 SPD_MODULES_DIR="${SPD_DIR}/modules"
+SPD_MODULE_BIN_DIR="${HOME}/.local/libexec/speech-dispatcher-modules"
 IRODORI_SPD_DIR="${XDG_CONFIG_HOME}/irodori-tts-spd"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME}/systemd/user"
 
@@ -38,8 +39,9 @@ Usage: $(basename "$0") [--systemd] [--update-voices] [--reset]
        $(basename "$0") --uninstall [--purge]
 
 Install the Irodori-TTS Speech Dispatcher output module:
-  - ${SPD_MODULES_DIR}/sd_irodori (launcher for speech_dispatcher/sd_irodori.py)
+  - ${SPD_MODULE_BIN_DIR}/sd_irodori (launcher for speech_dispatcher/sd_irodori.py)
   - ${SPD_MODULES_DIR}/irodori.conf
+  - AddModule entry in ${SPD_DIR}/speechd.conf (created from /etc if missing)
   - ${IRODORI_SPD_DIR}/config.json (created only if missing)
   - ${IRODORI_SPD_DIR}/voices/*.wav (copied only if missing)
   - With --systemd: ${SYSTEMD_USER_DIR}/irodori-tts-spd.service
@@ -48,7 +50,7 @@ Options:
   --systemd         Also write the systemd --user service unit.
   --update-voices   Overwrite existing reference WAVs in the config directory.
   --reset           Restore config.json and all reference WAVs to bundled defaults.
-  --uninstall       Remove the installed module files and systemd unit.
+  --uninstall       Remove the installed module files, speechd.conf entries, and systemd unit.
   --purge           With --uninstall, also remove ${IRODORI_SPD_DIR}
                     (config, voices, and saved reader settings).
 
@@ -73,7 +75,7 @@ if [[ "$UNINSTALL" -eq 1 ]] && [[ "$INSTALL_SYSTEMD" -eq 1 || "$UPDATE_VOICES" -
 fi
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  for module_file in "${SPD_MODULES_DIR}/irodori.conf" "${SPD_MODULES_DIR}/sd_irodori"; do
+  for module_file in "${SPD_MODULES_DIR}/irodori.conf" "${SPD_MODULE_BIN_DIR}/sd_irodori"; do
     if [[ -e "$module_file" ]]; then
       rm -f -- "$module_file"
       echo "Removed ${module_file}"
@@ -92,6 +94,15 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     echo "Not installed: ${unit_file}"
   fi
 
+  SPEECHD_CONF="${SPD_DIR}/speechd.conf"
+  UNINSTALL_PYTHON="${PYTHON_BIN:-python3}"
+  if command -v "${UNINSTALL_PYTHON}" >/dev/null 2>&1; then
+    "${UNINSTALL_PYTHON}" "${SCRIPT_DIR}/speechd_config.py" remove-module \
+      --config "${SPEECHD_CONF}"
+  else
+    echo "Warning: python interpreter not found (${UNINSTALL_PYTHON}); remove irodori entries from ${SPEECHD_CONF} manually." >&2
+  fi
+
   if [[ "$PURGE" -eq 1 ]]; then
     if [[ -e "$IRODORI_SPD_DIR" ]]; then
       rm -rf -- "$IRODORI_SPD_DIR"
@@ -106,12 +117,11 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   cat <<EOF
 
 Manual steps:
-1. Remove the AddModule/LanguageDefaultModule lines for irodori from ${SPD_DIR}/speechd.conf.
-2. Restart Speech Dispatcher so it stops loading the module.
+1. Restart Speech Dispatcher so it stops loading the module.
 EOF
   if [[ "$unit_removed" -eq 1 ]]; then
     cat <<EOF
-3. Run: systemctl --user daemon-reload
+2. Run: systemctl --user daemon-reload
 EOF
   fi
   exit 0
@@ -138,15 +148,21 @@ shell_single_quote() {
 PYTHON_SH="$(shell_single_quote "$PYTHON_BIN")"
 MODULE_SH="$(shell_single_quote "${SCRIPT_DIR}/sd_irodori.py")"
 
-mkdir -p "$SPD_MODULES_DIR" "$IRODORI_SPD_DIR"
+mkdir -p "$SPD_MODULES_DIR" "$SPD_MODULE_BIN_DIR" "$IRODORI_SPD_DIR"
 
 printf '%s\n' '#!/bin/sh' "exec ${PYTHON_SH} ${MODULE_SH} \"\$@\"" \
-  > "${SPD_MODULES_DIR}/sd_irodori"
-chmod +x "${SPD_MODULES_DIR}/sd_irodori"
-echo "Wrote ${SPD_MODULES_DIR}/sd_irodori"
+  > "${SPD_MODULE_BIN_DIR}/sd_irodori"
+chmod +x "${SPD_MODULE_BIN_DIR}/sd_irodori"
+echo "Wrote ${SPD_MODULE_BIN_DIR}/sd_irodori"
 
 cp "${SCRIPT_DIR}/irodori.conf" "${SPD_MODULES_DIR}/irodori.conf"
 echo "Wrote ${SPD_MODULES_DIR}/irodori.conf"
+
+SPEECHD_CONF="${SPD_DIR}/speechd.conf"
+"${PYTHON_BIN}" "${SCRIPT_DIR}/speechd_config.py" ensure-module \
+  --config "${SPEECHD_CONF}" \
+  --module-bin "${SPD_MODULE_BIN_DIR}/sd_irodori" \
+  --module-conf "${SPD_MODULES_DIR}/irodori.conf"
 
 if [[ "$RESET" -eq 1 ]]; then
   cp "${SCRIPT_DIR}/config.example.json" "${IRODORI_SPD_DIR}/config.json"
@@ -191,13 +207,10 @@ fi
 cat <<EOF
 
 Next steps:
-1. Ensure ${SPD_DIR}/speechd.conf exists (copy /etc/speech-dispatcher/speechd.conf if needed)
-   and add:
-
-   AddModule "irodori" "${SPD_MODULES_DIR}/sd_irodori" "${SPD_MODULES_DIR}/irodori.conf"
-   LanguageDefaultModule "ja" "irodori"
-   # Or set as the global default:
-   # DefaultModule irodori
+1. AddModule was configured in ${SPD_DIR}/speechd.conf.
+   To use Irodori-TTS by default, add one of:
+     DefaultModule irodori
+     LanguageDefaultModule "ja" "irodori"
 
 2. Start the daemon:
    ${PYTHON_BIN} ${REPO_ROOT}/speech_dispatcher/server.py --config ${IRODORI_SPD_DIR}/config.json
