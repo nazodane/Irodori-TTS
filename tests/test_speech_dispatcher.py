@@ -2891,6 +2891,48 @@ class ReaderAppHelperTests(unittest.TestCase):
         self.assertIs(idle_calls[0][0], worker_owner._screen_reader_query_done)
         self.assertEqual(idle_calls[0][1:], (True, None))
 
+    def test_firefox_test_page_launcher_and_button_handler(self) -> None:
+        from speech_dispatcher import app as reader_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "firefox-tts-test.html"
+            page.write_text("<!DOCTYPE html>", encoding="utf-8")
+            launches: list[tuple[list[str], dict[str, Any]]] = []
+
+            def fake_popen(command: list[str], **kwargs: Any):
+                launches.append((command, kwargs))
+                return SimpleNamespace()
+
+            reader_app.open_firefox_test_page(page_path=page, popen=fake_popen)
+            self.assertEqual(launches[0][0], ["firefox", page.resolve().as_uri()])
+            self.assertTrue(launches[0][1]["start_new_session"])
+
+            def missing_popen(command: list[str], **kwargs: Any):
+                del command, kwargs
+                raise FileNotFoundError("firefox")
+
+            with self.assertRaisesRegex(RuntimeError, "firefox が見つかりません"):
+                reader_app.open_firefox_test_page(page_path=page, popen=missing_popen)
+            with self.assertRaisesRegex(FileNotFoundError, "テストページが見つかりません"):
+                reader_app.open_firefox_test_page(
+                    page_path=Path(tmp) / "missing.html", popen=fake_popen
+                )
+
+        statuses: list[str] = []
+        owner = SimpleNamespace(_closing=False, _set_status=statuses.append)
+        with patch.object(reader_app, "open_firefox_test_page") as opener:
+            reader_app.ReaderWindow.on_open_firefox_test_page(owner, None)
+        opener.assert_called_once_with()
+        self.assertIn("開きました", statuses[-1])
+
+        with patch.object(
+            reader_app,
+            "open_firefox_test_page",
+            side_effect=RuntimeError("firefox が見つかりません"),
+        ):
+            reader_app.ReaderWindow.on_open_firefox_test_page(owner, None)
+        self.assertIn("開けませんでした: firefox が見つかりません", statuses[-1])
+
     def test_service_status_query_parses_and_formats_state(self) -> None:
         from speech_dispatcher import app as reader_app
 

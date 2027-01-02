@@ -1184,6 +1184,7 @@ def setup_action_label(action: str, install_state: str | None) -> str:
 
 SCREEN_READER_SCHEMA = "org.gnome.desktop.a11y.applications"
 SCREEN_READER_KEY = "screen-reader-enabled"
+FIREFOX_TEST_PAGE_PATH = Path(__file__).resolve().parent / "firefox-tts-test.html"
 
 ACTIVE_STATE_LABELS = {
     "active": "稼働中",
@@ -1417,6 +1418,32 @@ def open_screen_reader_settings(*, popen: Callable[..., Any] | None = None) -> N
         ) from exc
     except OSError as exc:
         raise RuntimeError(f"orca を起動できません: {exc}") from exc
+
+
+def open_firefox_test_page(
+    *,
+    page_path: Path = FIREFOX_TEST_PAGE_PATH,
+    popen: Callable[..., Any] | None = None,
+) -> None:
+    """Open the local speech synthesis test page in Firefox."""
+    page = Path(page_path)
+    if not page.is_file():
+        raise FileNotFoundError(f"テストページが見つかりません: {page}")
+    launch = popen or subprocess.Popen
+    try:
+        launch(
+            ["firefox", page.resolve().as_uri()],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "firefox が見つかりません。Firefox をインストールしてください。"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Firefox を起動できません: {exc}") from exc
 
 
 def query_service_logs(
@@ -1906,6 +1933,7 @@ class ReaderWindow(_WindowBase):
         self._screen_reader_widgets: dict[str, Any] = {}
         self._screen_reader_enabled: bool | None = None
         self._screen_reader_busy = False
+        self._firefox_widgets: dict[str, Any] = {}
         self._screen_reader_syncing = False
         self._connect_in_progress = False
         self._connect_pending = False
@@ -2098,6 +2126,8 @@ class ReaderWindow(_WindowBase):
         self._build_service_controls(service_content)
         service_content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         self._build_screen_reader_controls(service_content)
+        service_content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        self._build_firefox_controls(service_content)
 
         self.on_text_changed(self.text_view.get_buffer())
         self._set_connected(False)
@@ -3142,6 +3172,19 @@ class ReaderWindow(_WindowBase):
             "configure": configure_button,
         }
 
+    def _build_firefox_controls(self, container: Any) -> None:
+        heading = Gtk.Label(label="Firefox", xalign=0)
+        heading.add_css_class("heading")
+        container.append(heading)
+
+        open_button = Gtk.Button(label="Firefox でテストページを開く")
+        open_button.set_tooltip_text(
+            "speech_dispatcher/firefox-tts-test.html を Firefox で開きます"
+        )
+        open_button.connect("clicked", self.on_open_firefox_test_page)
+        container.append(open_button)
+        self._firefox_widgets = {"open": open_button}
+
     def _sync_screen_reader_switch(self, enabled: bool) -> None:
         switch = self._screen_reader_widgets.get("switch")
         if switch is None:
@@ -3284,6 +3327,16 @@ class ReaderWindow(_WindowBase):
             self._set_status(message)
             return
         self._set_status("スクリーンリーダーの設定を開きました。")
+
+    def on_open_firefox_test_page(self, _button: Any) -> None:
+        if self._closing:
+            return
+        try:
+            open_firefox_test_page()
+        except Exception as exc:
+            self._set_status(f"Firefox でテストページを開けませんでした: {exc}")
+            return
+        self._set_status("Firefox でテストページを開きました。")
 
     def _set_service_buttons_sensitive(self, service: ManagedService, *, enabled: bool) -> None:
         widgets = self._service_widgets.get(service.unit)
