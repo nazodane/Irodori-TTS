@@ -5,140 +5,481 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Firefox Speech Dispatcher Timing Test</title>
 <style>
-body {
-  font-family: sans-serif;
-  max-width: 900px;
-  margin: 2em auto;
-  padding: 1em;
+:root {
+  color-scheme: light;
+  --bg: #f4f6fb;
+  --surface: #ffffff;
+  --surface-muted: #f8f9fc;
+  --border: #dfe4ef;
+  --text: #1c2333;
+  --muted: #667085;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: #eef2ff;
+  --danger: #dc2626;
+  --danger-soft: #fef2f2;
+  --shadow: 0 12px 32px rgba(28, 35, 51, 0.08);
 }
-textarea {
-  width: 100%;
-  height: 220px;
+
+* {
   box-sizing: border-box;
 }
-button, select, input {
-  margin: 5px;
-  padding: 8px;
+
+body {
+  margin: 0;
+  padding: 32px 16px 48px;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at top left, #e0e7ff 0, transparent 34rem),
+    radial-gradient(circle at bottom right, #dbeafe 0, transparent 30rem),
+    var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans JP",
+    "Hiragino Sans", sans-serif;
+  line-height: 1.6;
 }
+
+main {
+  width: min(880px, 100%);
+  margin: 0 auto;
+  display: grid;
+  gap: 18px;
+}
+
+.hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 4px 0;
+}
+
+.hero h1 {
+  margin: 0;
+  font-size: clamp(1.5rem, 3vw, 2rem);
+  letter-spacing: -0.02em;
+}
+
+.hero p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 20px;
+  box-shadow: var(--shadow);
+}
+
+.card h2 {
+  margin: 0 0 14px;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+.field > span,
+.label {
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+textarea {
+  width: 100%;
+  min-height: 210px;
+  resize: vertical;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font: inherit;
+  line-height: 1.75;
+  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+}
+
+textarea:focus,
+select:focus,
+input:focus,
+button:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+}
+
+textarea:focus {
+  background: var(--surface);
+}
+
+.file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.file-row input[type="file"] {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--surface-muted);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85rem;
+}
+
+.hint {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+button,
+select,
+input[type="number"] {
+  font: inherit;
+}
+
+button {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 9px 14px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.15s, transform 0.1s, opacity 0.15s;
+}
+
+button:hover {
+  background: var(--accent-hover);
+}
+
+button:active {
+  transform: translateY(1px);
+}
+
+button.secondary {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: #d9defc;
+}
+
+button.secondary:hover {
+  background: #e3e8ff;
+}
+
+button.ghost {
+  background: transparent;
+  color: var(--muted);
+  border-color: var(--border);
+}
+
+button.ghost:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+button.danger {
+  background: var(--danger);
+}
+
+button.danger:hover {
+  background: #b91c1c;
+}
+
+button.small {
+  padding: 6px 10px;
+  font-size: 0.82rem;
+}
+
+select,
+input[type="number"] {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.voice-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.speed-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.speed-value {
+  font-size: 1.35rem;
+  font-weight: 750;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="range"] {
+  width: 100%;
+  margin: 8px 0 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.speed-scale {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.mode-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mode-button {
+  display: grid;
+  gap: 4px;
+  padding: 16px;
+  text-align: left;
+  border-radius: 14px;
+}
+
+.mode-button strong {
+  font-size: 0.98rem;
+}
+
+.mode-button span {
+  color: inherit;
+  font-size: 0.8rem;
+  font-weight: 500;
+  opacity: 0.82;
+}
+
+.mode-button.queue {
+  background: linear-gradient(135deg, #4f46e5, #6366f1);
+}
+
+.mode-button.queue:hover {
+  background: linear-gradient(135deg, #4338ca, #4f46e5);
+}
+
+.mode-button.split {
+  background: linear-gradient(135deg, #0d9488, #14b8a6);
+}
+
+.mode-button.split:hover {
+  background: linear-gradient(135deg, #0f766e, #0d9488);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+details.advanced {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-muted);
+}
+
+details.advanced summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 650;
+}
+
+.advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
 pre {
-  background: #eee;
-  padding: 12px;
+  margin: 0;
+  padding: 14px;
+  border-radius: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 350px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.65;
+}
+
+#status {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+#log {
+  min-height: 180px;
+  max-height: 360px;
   overflow: auto;
+  background: #111827;
+  color: #d1d5db;
 }
-section {
-  margin-bottom: 24px;
-  border-bottom: 1px solid #ccc;
-  padding-bottom: 15px;
+
+.log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
 }
-label {
-  display: inline-block;
-  margin: 5px;
+
+.log-header h2 {
+  margin: 0;
+}
+
+@media (max-width: 620px) {
+  body {
+    padding: 20px 12px 36px;
+  }
+
+  .card {
+    padding: 16px;
+    border-radius: 14px;
+  }
+
+  .mode-row,
+  .advanced-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .voice-row {
+    grid-template-columns: 1fr;
+  }
 }
 </style>
 </head>
 <body>
+<main>
+  <header class="hero">
+    <div>
+      <h1>Speech Dispatcher Timing Test</h1>
+      <p>Firefox の読み上げ速度とキュー／分割再生を確認します。</p>
+    </div>
+  </header>
 
-<h1>Speech Dispatcher Timing Test</h1>
-
-<section>
-<h2>1. テストファイル</h2>
-<input type="file" id="localFile"
- accept=".txt,.xml,.ssml,text/plain,application/xml">
-<button id="loadLocal">読み込み</button>
-<div id="fileInfo">ファイル未選択</div>
-</section>
-
-<section>
-<h2>2. テスト文章</h2>
-<textarea id="text">これはテストの一文目です。
+  <section class="card">
+    <h2>テスト文章</h2>
+    <textarea id="text">これはテストの一文目です。
 これはテストの二文目です。
 これはテストの三文目です。
 これはテストの四文目です。
 これはテストの五文目です。</textarea>
+    <p class="hint">1行を1つの発話として扱います。</p>
+    <div class="file-row">
+      <input type="file" id="localFile"
+        accept=".txt,.xml,.ssml,text/plain,application/xml">
+      <button id="loadLocal" class="secondary" type="button">読み込み</button>
+      <span id="fileInfo" class="hint" style="margin: 0;">ファイル未選択</span>
+    </div>
+  </section>
 
-<p>
-1行を1つの発話として扱います。
-</p>
-</section>
+  <section class="card">
+    <h2>音声と速度</h2>
+    <div class="voice-row">
+      <label class="field">
+        <span>音声</span>
+        <select id="voices"></select>
+      </label>
+      <button id="refreshVoices" class="secondary" type="button">音声更新</button>
+    </div>
 
-<section>
-<h2>3. 音声設定</h2>
+    <div class="speed-header">
+      <label class="label" for="rate">読み上げ速度</label>
+      <output id="rateValue" class="speed-value" for="rate">1.00×</output>
+    </div>
+    <input id="rate" type="range" min="0.5" max="2.5" step="0.05" value="1">
+    <div class="speed-scale" aria-hidden="true">
+      <span>0.5× 遅い</span>
+      <span>1.0× 普通</span>
+      <span>2.5× 速い</span>
+    </div>
 
-<label>音声
-<select id="voices"></select>
-</label>
+    <details class="advanced">
+      <summary>詳細設定</summary>
+      <div class="advanced-grid">
+        <label class="field">
+          <span>音高</span>
+          <input id="pitch" type="number" value="1" min="0" max="2" step="0.1">
+        </label>
+        <label class="field">
+          <span>音量</span>
+          <input id="volume" type="number" value="1" min="0" max="1" step="0.1">
+        </label>
+        <label class="field">
+          <span>END後の待機時間 (ms)</span>
+          <input id="delay" type="number" value="0" min="0" max="5000" step="50">
+        </label>
+      </div>
+    </details>
+  </section>
 
-<button id="refreshVoices">音声更新</button>
+  <section class="card">
+    <h2>読み上げ</h2>
+    <div class="mode-row">
+      <button class="mode-button queue" type="button"
+        onclick="runTest('queue')">
+        <strong>一括読み上げ</strong>
+        <span>全文をキューへまとめて投入</span>
+      </button>
+      <button class="mode-button split" type="button"
+        onclick="runTest('split')">
+        <strong>分割読み上げ</strong>
+        <span>1行ずつ終了を待って次を再生</span>
+      </button>
+    </div>
+    <div class="actions">
+      <button class="danger" type="button" onclick="stopTest()">停止</button>
+    </div>
+  </section>
 
-<br>
+  <section class="card">
+    <h2>状態</h2>
+    <pre id="status">待機中</pre>
+  </section>
 
-<label>速度
-<input id="rate" type="number"
- value="1" min="0.1" max="10" step="0.1">
-</label>
-
-<label>音高
-<input id="pitch" type="number"
- value="1" min="0" max="2" step="0.1">
-</label>
-
-<label>音量
-<input id="volume" type="number"
- value="1" min="0" max="1" step="0.1">
-</label>
-</section>
-
-<section>
-<h2>4. 発話制御</h2>
-
-<label>END後の待機時間(ms)
-<input id="delay" type="number"
- value="200" min="0" max="5000" step="50">
-</label>
-
-<br>
-
-<label>発話間の追加cancel
-<input type="checkbox" id="cancelBetween">
-</label>
-
-<br>
-
-<button onclick="runTest('queue')">
-A：通常キュー
-</button>
-
-<button onclick="runTest('cancel')">
-B：毎回cancel
-</button>
-
-<button onclick="runTest('endcancel')">
-C：END後cancel
-</button>
-
-<button onclick="runTest('delay')">
-D：END後遅延
-</button>
-
-<br>
-
-<button onclick="stopTest()">停止</button>
-</section>
-
-<section>
-<h2>5. 状態</h2>
-<pre id="status">待機中</pre>
-</section>
-
-<section>
-<h2>6. ログ</h2>
-<button onclick="clearLog()">ログ消去</button>
-<button onclick="copyLog()">ログコピー</button>
-<pre id="log"></pre>
-</section>
+  <section class="card">
+    <div class="log-header">
+      <h2>ログ</h2>
+      <div class="actions" style="margin: 0;">
+        <button class="ghost small" type="button" onclick="clearLog()">ログ消去</button>
+        <button class="ghost small" type="button" onclick="copyLog()">ログコピー</button>
+      </div>
+    </div>
+    <pre id="log"></pre>
+  </section>
+</main>
 
 <script>
 const synth = window.speechSynthesis;
@@ -175,9 +516,15 @@ async function copyLog() {
   );
 }
 
+function updateRateDisplay() {
+  const rate = Number($("rate").value);
+  $("rateValue").textContent = `${rate.toFixed(2)}×`;
+}
+
 function loadVoices() {
   const voices = synth.getVoices();
   const select = $("voices");
+  const previous = select.value;
   select.innerHTML = "";
 
   voices.forEach((voice, index) => {
@@ -186,6 +533,10 @@ function loadVoices() {
       index
     ));
   });
+
+  if (previous && Number(previous) < voices.length) {
+    select.value = previous;
+  }
 
   log("VOICES: " + voices.length);
 }
@@ -250,11 +601,13 @@ function runTest(selectedMode) {
   log("--------------------------------");
   log(`TEST START mode=${mode}`);
   log(`LINES=${lines.length}`);
+  log(`RATE=${Number($("rate").value).toFixed(2)}`);
   log(`DELAY=${$("delay").value}`);
-  log(`CANCEL_BETWEEN=${$("cancelBetween").checked}`);
   log("--------------------------------");
 
-  status(`実行中: ${mode}`);
+  status(mode === "queue"
+    ? "実行中: 一括読み上げ"
+    : "実行中: 分割読み上げ");
 
   if (mode === "queue") {
     runQueue(id);
@@ -263,7 +616,7 @@ function runTest(selectedMode) {
   }
 }
 
-// A: すべてを通常キューに投入
+// 一括: すべてを通常キューに投入
 function runQueue(id) {
   lines.forEach((line, index) => {
     const utterance = createUtterance(
@@ -275,7 +628,7 @@ function runQueue(id) {
   log("ALL QUEUED");
 }
 
-// B/C/D: 1文ずつ制御
+// 分割: 1行ずつ終了を待って次を投入
 function runSequential(id) {
   if (!running || id !== testId) return;
 
@@ -289,11 +642,6 @@ function runSequential(id) {
 
   log(`SUBMIT #${index + 1}`);
 
-  if (mode === "cancel") {
-    log(`CANCEL BEFORE #${index + 1}`);
-    synth.cancel();
-  }
-
   const utterance = createUtterance(
     line, index + 1
   );
@@ -305,13 +653,8 @@ function runSequential(id) {
 
     currentIndex++;
 
-    if (mode === "endcancel") {
-      log(`CANCEL AFTER END #${index + 1}`);
-      synth.cancel();
-    }
-
-    if (mode === "delay") {
-      const delay = Number($("delay").value);
+    const delay = Math.max(0, Number($("delay").value) || 0);
+    if (delay > 0) {
       log(`WAIT ${delay}ms`);
       setTimeout(() => runSequential(id), delay);
     } else {
@@ -364,12 +707,13 @@ async function loadLocalFile() {
 $("loadLocal").onclick = loadLocalFile;
 $("localFile").onchange = loadLocalFile;
 $("refreshVoices").onclick = loadVoices;
+$("rate").oninput = updateRateDisplay;
 
 synth.onvoiceschanged = loadVoices;
 
+updateRateDisplay();
 loadVoices();
 </script>
 
 </body>
 </html>
-
